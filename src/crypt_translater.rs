@@ -57,12 +57,13 @@ pub(crate) struct ChaCha {
 }
 
 impl ChaCha {
-    pub fn new(key: &[u8], nonce: &[u8]) -> ChaCha {
+    /// Chave de 32 bytes e nonce de 8 ou 12; qualquer outra coisa (vinda do servidor) e erro.
+    pub fn new(key: &[u8], nonce: &[u8]) -> Result<ChaCha, &'static str> {
         if key.len() != 32 {
-            panic!("ChaCha key is 32 bytes length");
+            return Err("chave ChaCha deve ter 32 bytes");
         }
         if nonce.len() != 8 && nonce.len() != 12 {
-            panic!("ChaCha nonce is 8 bytes or 12 bytes length");
+            return Err("nonce ChaCha deve ter 8 ou 12 bytes");
         }
 
         let key = key
@@ -75,12 +76,6 @@ impl ChaCha {
             .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect::<Vec<u32>>();
 
-        if key.len() != 8 {
-            panic!("Invalid key length.");
-        }
-        if nonce.len() != 2 && nonce.len() != 3 {
-            panic!("Invalid nonce length.");
-        }
 
         let counter = 0u64;
 
@@ -92,7 +87,7 @@ impl ChaCha {
             block_pos: 0,
         };
         chacha.set_chacha20_round_block();
-        chacha
+        Ok(chacha)
     }
 
     fn to_state(&self) -> [u32; 16] {
@@ -172,7 +167,11 @@ pub(crate) struct Arc4 {
 }
 
 impl Arc4 {
-    pub fn new(key: &[u8]) -> Arc4 {
+    /// Chave de 1 a 256 bytes (RC4); vazia ou maior e erro, nao panic.
+    pub fn new(key: &[u8]) -> Result<Arc4, &'static str> {
+        if key.is_empty() || key.len() > 256 {
+            return Err("chave Arc4 deve ter de 1 a 256 bytes");
+        }
         let mut state: Vec<u8> = Vec::new();
         for i in 0..256 {
             state.push(i as u8);
@@ -190,7 +189,7 @@ impl Arc4 {
             index1 = (index1 + 1) % key.len();
         }
 
-        Arc4 { state, x: 0, y: 0 }
+        Ok(Arc4 { state, x: 0, y: 0 })
     }
 }
 
@@ -216,12 +215,12 @@ impl CryptTranslator for Arc4 {
 
 #[test]
 fn test_arc4() {
-    let mut a1 = Arc4::new(b"a key");
+    let mut a1 = Arc4::new(b"a key").unwrap();
     let enc = a1.translate(b"plain text");
     let correct: Vec<u8> = vec![0x4b, 0x4b, 0xdc, 0x65, 0x02, 0xb3, 0x08, 0x17, 0x48, 0x82];
     assert_eq!(&enc, &correct);
 
-    let mut a2 = Arc4::new(b"a key");
+    let mut a2 = Arc4::new(b"a key").unwrap();
     let plain = a2.translate(&enc);
     assert_eq!(&plain, b"plain text");
 }
@@ -232,10 +231,21 @@ fn test_chacha() {
     let key =
         hex::decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").unwrap();
     let nonce = hex::decode("000000000000000000000000").unwrap();
-    let mut a1 = ChaCha::new(&key, &nonce);
+    let mut a1 = ChaCha::new(&key, &nonce).unwrap();
     let enc = a1.translate(b"plain text");
 
-    let mut a2 = ChaCha::new(&key, &nonce);
+    let mut a2 = ChaCha::new(&key, &nonce).unwrap();
     let plain = a2.translate(&enc);
     assert_eq!(&plain, b"plain text");
+}
+
+#[test]
+fn bad_key_or_nonce_sizes_are_errors_not_panics() {
+    assert!(ChaCha::new(&[0u8; 31], &[0u8; 12]).is_err());
+    assert!(ChaCha::new(&[0u8; 32], &[0u8; 9]).is_err());
+    assert!(ChaCha::new(&[0u8; 32], &[0u8; 8]).is_ok());
+    assert!(ChaCha::new(&[0u8; 32], &[0u8; 12]).is_ok());
+    assert!(Arc4::new(&[]).is_err());
+    assert!(Arc4::new(&[1u8; 257]).is_err());
+    assert!(Arc4::new(&[1u8; 256]).is_ok());
 }

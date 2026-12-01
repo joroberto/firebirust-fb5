@@ -417,7 +417,11 @@ pub fn guess_wire_crypt(buf: &[u8]) -> Result<(Vec<u8>, Vec<u8>), &'static str> 
     if available_plugins.contains(&"ChaCha64") {
         for nonce in &plugin_nonce {
             if nonce.len() >= 9 && &nonce[0..9] == b"ChaCha64\x00" {
-                return Ok((b"ChaCha64".to_vec(), nonce[9..].to_vec()));
+                let rest = &nonce[9..];
+                if rest.len() != 8 && rest.len() != 12 {
+                    return Err(malformed);
+                }
+                return Ok((b"ChaCha64".to_vec(), rest.to_vec()));
             }
         }
     } else if available_plugins.contains(&"ChaCha") {

@@ -64,8 +64,8 @@ fn get_prime() -> (BigInt, BigInt, BigInt) {
 /// protocolo SRP exige recusar).
 pub fn valid_server_public(key_public_b: &BigInt) -> bool {
     let (prime, _, _) = get_prime();
-    let reduced = ((key_public_b % &prime) + &prime) % &prime;
-    reduced != BigInt::from(0u32)
+    // 0 < B < N (tambem recusa B maior que N, que `pad` truncaria em silencio).
+    key_public_b > &BigInt::from(0u32) && key_public_b < &prime
 }
 
 pub fn get_scramble(key_public_a: &BigInt, key_public_b: &BigInt) -> BigInt {
@@ -350,4 +350,34 @@ fn test_srp_many_random_rounds() {
         );
         assert_eq!(server, client);
     }
+}
+
+/// Item 19 (SRP-PAD): o scramble e SHA1(A || B) com os valores em bytes MINIMOS (sem zeros a
+/// esquerda), como o Firebird (`getBytes`) e o driver Go (`pad` corta os zeros: srp.go:45-72).
+/// Completar ate 128 bytes quebraria a autenticacao quando A ou B tem menos de 128 bytes.
+#[test]
+fn test_scramble_uses_minimal_bytes_like_firebird_and_go() {
+    let a = BigInt::from(5u32);
+    let b = BigInt::from(0x0102u32);
+    assert_eq!(pad(&a), vec![5u8]);
+    assert_eq!(pad(&b), vec![1u8, 2u8]);
+    let mut hasher = Sha1::new();
+    hasher.update([5u8]);
+    hasher.update([1u8, 2u8]);
+    let expected = utils::bytes_to_big_int(&hasher.finalize());
+    assert_eq!(get_scramble(&a, &b), expected);
+    // A com zeros a esquerda no tamanho de 128 bytes ainda e minimo
+    let big = BigInt::from(1u32) << 1000usize;
+    assert_eq!(pad(&big).len(), 126);
+}
+
+#[test]
+fn test_server_public_must_be_between_zero_and_n() {
+    let (prime, _, _) = get_prime();
+    assert!(!valid_server_public(&BigInt::from(0u32)));
+    assert!(!valid_server_public(&BigInt::from(-5)));
+    assert!(!valid_server_public(&prime));
+    assert!(!valid_server_public(&(&prime + 1)));
+    assert!(valid_server_public(&BigInt::from(1u32)));
+    assert!(valid_server_public(&(&prime - 1)));
 }

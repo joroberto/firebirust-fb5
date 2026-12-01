@@ -45,17 +45,19 @@ impl WireChannelAsync {
         })
     }
 
-    pub fn set_crypt_key(&mut self, plugin: &[u8], key: &[u8], nonce: &[u8]) {
+    pub fn set_crypt_key(&mut self, plugin: &[u8], key: &[u8], nonce: &[u8]) -> Result<(), Error> {
+        let bad = |m: &'static str| Error::FirebirdError(super::error::FirebirdError::new(m, 0));
         if plugin == b"ChaCha64" || plugin == b"ChaCha" {
             let mut hasher = Sha256::new();
             hasher.update(&key);
             let key = &hasher.finalize().to_vec();
-            self.read_trans = Some(Box::new(ChaCha::new(key, nonce)));
-            self.write_trans = Some(Box::new(ChaCha::new(key, nonce)));
+            self.read_trans = Some(Box::new(ChaCha::new(key, nonce).map_err(bad)?));
+            self.write_trans = Some(Box::new(ChaCha::new(key, nonce).map_err(bad)?));
         } else if plugin == b"Arc4" {
-            self.read_trans = Some(Box::new(Arc4::new(key)));
-            self.write_trans = Some(Box::new(Arc4::new(key)));
+            self.read_trans = Some(Box::new(Arc4::new(key).map_err(bad)?));
+            self.write_trans = Some(Box::new(Arc4::new(key).map_err(bad)?));
         }
+        Ok(())
     }
 
     pub async fn read(&mut self, n: usize) -> Result<Vec<u8>, Error> {

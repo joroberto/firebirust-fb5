@@ -83,6 +83,173 @@ pub struct WireProtocol {
     timezone: String,
 }
 
+/// Leitor com limites do buffer de info do describe: falta de byte e `None`, nunca panic.
+struct InfoReader<'a> {
+    buf: &'a [u8],
+    i: usize,
+}
+
+impl<'a> InfoReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, i: 0 }
+    }
+    fn peek(&self) -> Option<u8> {
+        self.buf.get(self.i).copied()
+    }
+    fn peek2(&self) -> Option<u8> {
+        self.buf.get(self.i + 1).copied()
+    }
+    fn u8(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.i += 1;
+        Some(b)
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.i.checked_add(n)?;
+        let s = self.buf.get(self.i..end)?;
+        self.i = end;
+        Some(s)
+    }
+    /// Item do info: tamanho u16 little endian e o valor.
+    fn item(&mut self) -> Option<&'a [u8]> {
+        let l = self.take(2)?;
+        let n = u16::from_le_bytes([l[0], l[1]]) as usize;
+        self.take(n)
+    }
+    fn rest(&self) -> &'a [u8] {
+        &self.buf[self.i.min(self.buf.len())..]
+    }
+}
+
+/// Inteiro little endian de 1 a 4 bytes.
+fn info_uint(v: &[u8]) -> Option<u32> {
+    if v.is_empty() || v.len() > 4 {
+        return None;
+    }
+    Some(v.iter().rev().fold(0u32, |acc, b| (acc << 8) | *b as u32))
+}
+
+const MAX_COLUMNS: usize = 32767;
+const MAXIMO_SQLLEN: i32 = 65535;
+const MALFORMED: &str = "describe do statement malformado";
+
+/// Itens de coluna do describe (`isc_info_sql_*`). `Ok(proximo indice)` quando o servidor
+/// truncou e pede continuacao; `Ok(-1)` quando acabou. Tudo checado: buffer curto, tag
+/// desconhecida e indice fora de 1..=colunas sao erro.
+fn parse_select_items_buf(buf: &[u8], xsqlda: &mut [XSQLVar]) -> Result<isize, &'static str> {
+    let mut r = InfoReader::new(buf);
+    let mut index: usize = 0;
+    loop {
+        let item = r.u8().ok_or(MALFORMED)?;
+        if item == ISC_INFO_END {
+            break;
+        }
+        match item {
+            ISC_INFO_SQL_SQLDA_SEQ => {
+                index = info_uint(r.item().ok_or(MALFORMED)?).ok_or(MALFORMED)? as usize;
+            }
+            ISC_INFO_SQL_TYPE
+            | ISC_INFO_SQL_SUB_TYPE
+            | ISC_INFO_SQL_SCALE
+            | ISC_INFO_SQL_LENGTH
+            | ISC_INFO_SQL_NULL_IND => {
+                let value = info_uint(r.item().ok_or(MALFORMED)?).ok_or(MALFORMED)?;
+                if index == 0 || index > xsqlda.len() {
+                    return Err(MALFORMED);
+                }
+                let x = &mut xsqlda[index - 1];
+                match item {
+                    ISC_INFO_SQL_TYPE => x.sqltype = if value % 2 != 0 { value - 1 } else { value },
+                    ISC_INFO_SQL_SUB_TYPE => x.sqlsubtype = value as i32,
+                    ISC_INFO_SQL_SCALE => x.sqlscale = value as i32,
+                    ISC_INFO_SQL_LENGTH => x.sqllen = value as i32,
+                    _ => x.null_ok = value != 0,
+                }
+            }
+            ISC_INFO_SQL_FIELD | ISC_INFO_SQL_RELATION | ISC_INFO_SQL_OWNER | ISC_INFO_SQL_ALIAS => {
+                let text = utils::bytes_to_str(r.item().ok_or(MALFORMED)?);
+                if index == 0 || index > xsqlda.len() {
+                    return Err(MALFORMED);
+                }
+                let x = &mut xsqlda[index - 1];
+                match item {
+                    ISC_INFO_SQL_FIELD => x.fieldname = text,
+                    ISC_INFO_SQL_RELATION => x.relname = text,
+                    ISC_INFO_SQL_OWNER => x.ownname = text,
+                    _ => x.aliasname = text,
+                }
+            }
+            ISC_INFO_TRUNCATED => return Ok(index as isize),
+            ISC_INFO_SQL_DESCRIBE_END => {}
+            _ => return Err(MALFORMED),
+        }
+    }
+    Ok(-1)
+}
+
+/// `[select, describe_vars, tamanho, n colunas]` seguido dos itens: o cabecalho do describe.
+/// Devolve o numero de colunas e os itens que vem depois.
+fn describe_head<'a>(r: &mut InfoReader<'a>) -> Result<usize, &'static str> {
+    if r.u8() != Some(ISC_INFO_SQL_SELECT) || r.u8() != Some(ISC_INFO_SQL_DESCRIBE_VARS) {
+        return Err(MALFORMED);
+    }
+    let columns = info_uint(r.item().ok_or(MALFORMED)?).ok_or(MALFORMED)? as usize;
+    if columns > MAX_COLUMNS {
+        return Err(MALFORMED);
+    }
+    Ok(columns)
+}
+
+/// Primeiro buffer do prepare: tipo do statement e, se houver, o describe das colunas.
+/// Devolve (tipo, colunas ainda sem validar, proximo indice a pedir ou -1).
+fn parse_describe_first(buf: &[u8]) -> Result<(u32, Vec<XSQLVar>, isize), &'static str> {
+    let mut r = InfoReader::new(buf);
+    let mut stmt_type = 0;
+    let mut xsqlda: Vec<XSQLVar> = Vec::new();
+    let mut next = -1isize;
+    while let Some(tag) = r.peek() {
+        if tag == ISC_INFO_SQL_STMT_TYPE {
+            r.u8();
+            stmt_type = info_uint(r.item().ok_or(MALFORMED)?).ok_or(MALFORMED)?;
+        } else if tag == ISC_INFO_SQL_SELECT && r.peek2() == Some(ISC_INFO_SQL_DESCRIBE_VARS) {
+            let columns = describe_head(&mut r)?;
+            xsqlda = (0..columns).map(|_| XSQLVar::new()).collect();
+            next = parse_select_items_buf(r.rest(), &mut xsqlda)?;
+            break;
+        } else {
+            break;
+        }
+    }
+    Ok((stmt_type, xsqlda, next))
+}
+
+/// Continuacao do describe (mesma forma do cabecalho, sem tipo de statement).
+fn parse_describe_more(buf: &[u8], xsqlda: &mut [XSQLVar]) -> Result<isize, &'static str> {
+    let mut r = InfoReader::new(buf);
+    let columns = describe_head(&mut r)?;
+    if columns != xsqlda.len() {
+        return Err(MALFORMED);
+    }
+    parse_select_items_buf(r.rest(), xsqlda)
+}
+
+/// Tipos que o driver sabe ler/escrever e tamanhos coerentes; o resto e erro no prepare.
+fn validate_columns(xsqlda: &[XSQLVar]) -> Result<(), &'static str> {
+    for x in xsqlda {
+        if !x.is_supported_type() || x.sqllen < 0 || x.sqllen > MAXIMO_SQLLEN {
+            return Err("coluna com tipo ou tamanho invalido no describe");
+        }
+    }
+    Ok(())
+}
+
+/// Tetos de comprimento lidos do fio (recusados antes de ler).
+const MAX_TEXT: usize = 65536;
+const MAX_RESPONSE_BUF: usize = 16 * 1024 * 1024;
+const MAX_HANDSHAKE_FIELD: usize = 65536;
+const MAX_BLOB_BYTES: usize = 1 << 30;
+const MAX_EMPTY_SEGMENTS: usize = 16;
+
 /// Prazo de leitura/escrita das operacoes de limpeza (detach, rollback, free) numa conexao
 /// que ainda parece saudavel.
 const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -182,10 +349,22 @@ impl WireProtocol {
     }
 
     fn send_packets(&mut self) -> Result<(), Error> {
-        self.channel.write(&self.write_buf)?;
-        self.channel.flush()?;
+        let result = self
+            .channel
+            .write(&self.write_buf)
+            .and_then(|_| self.channel.flush());
+        // Falhou ou nao, o que estava no buffer de saida nao vale mais.
         self.write_buf.clear();
-        Ok(())
+        result
+    }
+
+    /// Comprimento vindo do fio acima do teto: recusa ANTES de ler e inutiliza o canal.
+    fn bounded(&mut self, n: usize, max: usize) -> Result<usize, Error> {
+        if n > max {
+            self.channel.mark_failed();
+            return Err(protocol_error("comprimento do fio acima do limite"));
+        }
+        Ok(n)
     }
 
     fn suspend_buffer(&mut self) -> Vec<u8> {
@@ -256,8 +435,9 @@ impl WireProtocol {
                     }
                 }
                 ISC_ARG_STRING => {
-                    let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?);
-                    let s = utils::bytes_to_str(&self.recv_packets_alignment(nbytes as usize)?);
+                    let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+                    let nbytes = self.bounded(nbytes, MAX_TEXT)?;
+                    let s = utils::bytes_to_str(&self.recv_packets_alignment(nbytes)?);
                     num_arg += 1;
                     if !in_warning {
                         let place_folder = format!("@{}", num_arg);
@@ -265,15 +445,17 @@ impl WireProtocol {
                     }
                 }
                 ISC_ARG_INTERPRETED => {
-                    let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?);
-                    let s = utils::bytes_to_str(&self.recv_packets_alignment(nbytes as usize)?);
+                    let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+                    let nbytes = self.bounded(nbytes, MAX_TEXT)?;
+                    let s = utils::bytes_to_str(&self.recv_packets_alignment(nbytes)?);
                     if !in_warning {
                         message.push_str(&s);
                     }
                 }
                 ISC_ARG_SQL_STATE => {
-                    let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?);
-                    self.recv_packets_alignment(nbytes as usize)?; // skip status code
+                    let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+                    let nbytes = self.bounded(nbytes, MAX_TEXT)?;
+                    self.recv_packets_alignment(nbytes)?; // skip status code
                 }
                 ISC_ARG_UNIX | ISC_ARG_WIN32 | ISC_ARG_NEXT_MACH => {
                     // Codigo de erro do sistema operacional: um inteiro.
@@ -296,8 +478,9 @@ impl WireProtocol {
     pub(crate) fn parse_op_response(&mut self) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
         let h: i32 = utils::bytes_to_buint32(&self.recv_packets(4)?) as i32;
         let oid: Vec<u8> = self.recv_packets(8)?;
-        let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?);
-        let buf: Vec<u8> = self.recv_packets_alignment(nbytes as usize)?;
+        let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+        let nbytes = self.bounded(nbytes, MAX_RESPONSE_BUF)?;
+        let buf: Vec<u8> = self.recv_packets_alignment(nbytes)?;
 
         let (gds_codes, sql_code, message) = self.parse_status_vector()?;
 
@@ -347,9 +530,11 @@ impl WireProtocol {
         }
 
         let mut ln: usize = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+        ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
         let mut data = self.recv_packets_alignment(ln)?;
 
         ln = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+        ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
         self.accept_plugin_name =
             String::from_utf8_lossy(&self.recv_packets_alignment(ln)?).to_string();
 
@@ -360,6 +545,7 @@ impl WireProtocol {
 
         // skip keys
         ln = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+        ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
         self.recv_packets_alignment(ln)?;
 
         if self.accept_plugin_name != "Srp" && self.accept_plugin_name != "Srp256" {
@@ -383,16 +569,20 @@ impl WireProtocol {
             }
 
             ln = utils::bytes_to_buint32(&self.recv_packets_alignment(4)?) as usize;
+        ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
             data = self.recv_packets_alignment(ln)?;
 
             ln = utils::bytes_to_buint32(&self.recv_packets_alignment(4)?) as usize;
+        ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
             self.recv_packets_alignment(ln)?; // plugin_name
 
             ln = utils::bytes_to_buint32(&self.recv_packets_alignment(4)?) as usize;
+        ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
             self.recv_packets_alignment(ln)?; // plugin_name_list
 
             // skip keys
             ln = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+        ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
             self.recv_packets_alignment(ln)?;
         }
         // Dados de autenticacao do servidor: [u16 tamanho do sal][sal][u16][B em hexa]. Servidor
@@ -430,7 +620,7 @@ impl WireProtocol {
         if encrypt_plugin != b"" && options["wire_crypt"] == "true" && session_key != b"" {
             self.op_crypt(&encrypt_plugin)?;
             self.channel
-                .set_crypt_key(&encrypt_plugin, &session_key, &nonce);
+                .set_crypt_key(&encrypt_plugin, &session_key, &nonce)?;
             self.op_response()?;
         } else {
             self.auth_data = Some(auth_data); // use in op_attach(), op_create()
@@ -439,133 +629,43 @@ impl WireProtocol {
         Ok(())
     }
 
-    fn parse_select_items(&mut self, buf: &[u8], xsqlda: &mut [XSQLVar]) -> Result<isize, Error> {
-        let mut index: usize = 0;
-        let mut i: usize = 0;
-        let mut item = buf[i];
-        while item != ISC_INFO_END {
-            i += 1;
-            match item {
-                ISC_INFO_SQL_SQLDA_SEQ => {
-                    let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                    i += 2;
-                    index = utils::bytes_to_uint32(&buf[i..i + ln]) as usize;
-                    i += ln;
-                }
-                ISC_INFO_SQL_TYPE => {
-                    let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                    i += 2;
-                    let mut sqltype = utils::bytes_to_uint32(&buf[i..i + ln]);
-                    if sqltype % 2 != 0 {
-                        sqltype -= 1;
-                    }
-                    xsqlda[index - 1].sqltype = sqltype;
-                    i += ln;
-                }
-                ISC_INFO_SQL_SUB_TYPE => {
-                    let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                    i += 2;
-                    let sqlsubtype = utils::bytes_to_uint32(&buf[i..i + ln]) as i32;
-                    xsqlda[index - 1].sqlsubtype = sqlsubtype;
-                    i += ln;
-                }
-                ISC_INFO_SQL_SCALE => {
-                    let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                    i += 2;
-                    xsqlda[index - 1].sqlscale = utils::bytes_to_uint32(&buf[i..i + ln]) as i32;
-                    i += ln;
-                }
-                ISC_INFO_SQL_LENGTH => {
-                    let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                    i += 2;
-                    xsqlda[index - 1].sqllen = utils::bytes_to_uint32(&buf[i..i + ln]) as i32;
-                    i += ln;
-                }
-                ISC_INFO_SQL_NULL_IND => {
-                    let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                    i += 2;
-                    xsqlda[index - 1].null_ok = utils::bytes_to_uint32(&buf[i..i + ln]) != 0;
-                    i += ln;
-                }
-                ISC_INFO_SQL_FIELD => {
-                    let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                    i += 2;
-                    xsqlda[index - 1].fieldname = utils::bytes_to_str(&buf[i..i + ln]);
-                    i += ln;
-                }
-                ISC_INFO_SQL_RELATION => {
-                    let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                    i += 2;
-                    xsqlda[index - 1].relname = utils::bytes_to_str(&buf[i..i + ln]);
-                    i += ln;
-                }
-                ISC_INFO_SQL_OWNER => {
-                    let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                    i += 2;
-                    xsqlda[index - 1].ownname = utils::bytes_to_str(&buf[i..i + ln]);
-                    i += ln;
-                }
-                ISC_INFO_SQL_ALIAS => {
-                    let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                    i += 2;
-                    xsqlda[index - 1].aliasname = utils::bytes_to_str(&buf[i..i + ln]);
-                    i += ln;
-                }
-                ISC_INFO_TRUNCATED => return Ok(index as isize),
-                ISC_INFO_SQL_DESCRIBE_END => { /* NOTHING */ }
-                _ => panic!("protocol sequence fail!"),
-            }
-
-            item = buf[i]
-        }
-
-        Ok(-1)
-    }
-
     pub fn parse_xsqlda(
         &mut self,
         buf: &[u8],
         stmt_handle: i32,
     ) -> Result<(u32, Vec<XSQLVar>), Error> {
-        let mut xsqlda: Vec<XSQLVar> = Vec::new();
-        let mut stmt_type = 0;
-
-        let mut i: usize = 0;
-        while i < buf.len() {
-            if buf[i] == ISC_INFO_SQL_STMT_TYPE && buf[i + 1] == 4 && buf[i + 2] == 0 {
-                i += 1;
-                let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                i += 2;
-                stmt_type = utils::bytes_to_uint32(&buf[i..i + ln]);
-                i += ln;
-            } else if buf[i] == ISC_INFO_SQL_SELECT && buf[i + 1] == ISC_INFO_SQL_DESCRIBE_VARS {
-                i += 2;
-                let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                i += 2;
-                let col_len = utils::bytes_to_uint32(&buf[i..i + ln]) as usize;
-                for _ in 0..col_len {
-                    xsqlda.push(XSQLVar::new());
-                }
-                let mut next_index: i16 =
-                    self.parse_select_items(&buf[i + ln..], &mut xsqlda)? as i16;
-                while next_index > 0 {
-                    // more describe vars
-                    let mut vars: Vec<u8> = Vec::new();
-                    vars.push(ISC_INFO_SQL_SQLDA_START);
-                    vars.push(2);
-                    vars.write(&utils::int16_to_bytes(next_index as u16))?;
-                    vars.write(&info_sql_select_describe_vars())?;
-                    self.op_info_sql(stmt_handle, &vars)?;
-                    let (_, _, buf) = self.op_response()?;
-                    let ln: usize = utils::bytes_to_uint16(&buf[2..4]) as usize;
-                    next_index = self.parse_select_items(&buf[4 + ln..], &mut xsqlda)? as i16;
-                }
-            } else {
-                break;
+        let (stmt_type, mut xsqlda, mut next_index) =
+            parse_describe_first(buf).map_err(|m| self.describe_fail(m))?;
+        let mut rounds = 0;
+        while next_index > 0 {
+            // O servidor truncou: pede o resto a partir do indice. Sem progresso ou voltas
+            // demais e resposta de servidor fora do protocolo.
+            rounds += 1;
+            if rounds > xsqlda.len() + 2 {
+                return Err(self.describe_fail(MALFORMED));
+            }
+            let mut vars: Vec<u8> = Vec::new();
+            vars.push(ISC_INFO_SQL_SQLDA_START);
+            vars.push(2);
+            vars.write(&utils::int16_to_bytes(next_index as u16))?;
+            vars.write(&info_sql_select_describe_vars())?;
+            self.op_info_sql(stmt_handle, &vars)?;
+            let (_, _, more) = self.op_response()?;
+            let previous = next_index;
+            next_index = parse_describe_more(&more, &mut xsqlda)
+                .map_err(|m| self.describe_fail(m))?;
+            if next_index > 0 && next_index <= previous {
+                return Err(self.describe_fail(MALFORMED));
             }
         }
-
+        validate_columns(&xsqlda).map_err(|m| self.describe_fail(m))?;
         Ok((stmt_type, xsqlda))
+    }
+
+    /// Describe fora do protocolo: erro comum e canal inutilizado (o resto do fio nao e confiavel).
+    fn describe_fail(&mut self, message: &str) -> Error {
+        self.channel.mark_failed();
+        protocol_error(message)
     }
 
     pub fn rowcount(&mut self, stmt_handle: i32, stmt_type: u32) -> Result<usize, Error> {
@@ -590,33 +690,83 @@ impl WireProtocol {
         blob_id: &Vec<u8>,
         trans_handle: i32,
     ) -> Result<Vec<u8>, Error> {
-        let buf = self.suspend_buffer();
+        // O buffer de saida suspenso volta SEMPRE, inclusive em erro.
+        let saved = self.suspend_buffer();
+        let result = self.read_blob(blob_id, trans_handle);
+        self.resume_buffer(&saved);
+        result
+    }
 
-        let mut blob: Vec<u8> = Vec::new();
+    fn read_blob(&mut self, blob_id: &Vec<u8>, trans_handle: i32) -> Result<Vec<u8>, Error> {
         self.op_open_blob2(blob_id, trans_handle)?;
         let (blob_handle, _, _) = self.op_response()?;
-        let mut more_data: i32 = 1;
-        while more_data != 2 {
-            self.op_get_segment(blob_handle)?;
-            let (more_data2, _, buf) = self.op_response()?;
-            more_data = more_data2;
-            let mut i: usize = 0;
-            while i < buf.len() {
-                let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                blob.write(&buf[i + 2..i + 2 + ln])?;
-                i += ln + 2;
+        match self.read_blob_segments(blob_handle) {
+            Ok(blob) => {
+                self.close_blob(blob_handle)?;
+                Ok(blob)
+            }
+            Err(e) => {
+                // Erro no meio: o handle nao fica aberto no servidor ate o fim da transacao.
+                self.close_blob_best_effort(blob_handle);
+                Err(e)
             }
         }
+    }
 
+    fn read_blob_segments(&mut self, blob_handle: i32) -> Result<Vec<u8>, Error> {
+        let mut blob: Vec<u8> = Vec::new();
+        let mut more_data: i32 = 1;
+        let mut empty_in_a_row = 0;
+        while more_data != 2 {
+            self.op_get_segment(blob_handle)?;
+            let (more, _, buf) = self.op_response()?;
+            more_data = more;
+            let before = blob.len();
+            let mut i: usize = 0;
+            while i < buf.len() {
+                let ln = match buf.get(i..i + 2) {
+                    Some(h) => utils::bytes_to_uint16(h) as usize,
+                    None => return Err(self.describe_fail("segmento de BLOB truncado")),
+                };
+                let Some(segment) = buf.get(i + 2..i + 2 + ln) else {
+                    return Err(self.describe_fail("segmento de BLOB truncado"));
+                };
+                blob.extend_from_slice(segment);
+                i += ln + 2;
+            }
+            if blob.len() > MAX_BLOB_BYTES {
+                return Err(self.describe_fail("BLOB acima do limite"));
+            }
+            // Resposta sem dado e sem fim: servidor que nao progride nao prende o laco.
+            if blob.len() == before && more_data != 2 {
+                empty_in_a_row += 1;
+                if empty_in_a_row > MAX_EMPTY_SEGMENTS {
+                    return Err(self.describe_fail("BLOB sem progresso"));
+                }
+            } else {
+                empty_in_a_row = 0;
+            }
+        }
+        Ok(blob)
+    }
+
+    fn close_blob(&mut self, blob_handle: i32) -> Result<(), Error> {
         self.op_close_blob(blob_handle)?;
         if (self.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
             self.lazy_response_count += 1;
         } else {
             self.op_response()?;
         }
+        Ok(())
+    }
 
-        self.resume_buffer(&buf);
-        Ok(blob)
+    fn close_blob_best_effort(&mut self, blob_handle: i32) {
+        if self.channel.is_failed() {
+            return;
+        }
+        self.begin_cleanup();
+        let _ = self.close_blob(blob_handle);
+        self.end_cleanup();
     }
 
     pub fn op_connect(
@@ -1207,12 +1357,21 @@ impl WireProtocol {
                     row.push(CellValue::Null)
                 } else {
                     let ln = if x.io_length() < 0 {
-                        utils::bytes_to_buint32(&self.recv_packets(4)?) as usize
+                        let n = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+                        // VARCHAR nunca passa do tamanho declarado no describe.
+                        self.bounded(n, x.sqllen as usize)?
                     } else {
                         x.io_length() as usize
                     };
-                    let raw_value = self.recv_packets_alignment(ln as usize)?;
-                    row.push(x.value(&raw_value)?);
+                    let raw_value = self.recv_packets_alignment(ln)?;
+                    match x.value(&raw_value) {
+                        Ok(v) => row.push(v),
+                        Err(e) => {
+                            // O resto da linha e das seguintes ficou no fio.
+                            self.channel.mark_failed();
+                            return Err(e.into());
+                        }
+                    }
                 }
             }
             rows.push(row);
@@ -1223,6 +1382,9 @@ impl WireProtocol {
                 OP_FETCH_RESPONSE => {}
                 OP_RESPONSE => {
                     self.parse_op_response()?;
+                    // Resposta benigna no lugar do cabecalho da linha: dados truncados e fluxo
+                    // fora do esperado; nunca sucesso silencioso.
+                    self.channel.mark_failed();
                     return Err(protocol_error("op_response sem erro no meio das linhas"));
                 }
                 _ => {
@@ -1235,6 +1397,31 @@ impl WireProtocol {
         }
 
         Ok((rows, status != 100))
+    }
+
+    /// Execute + fetch no mesmo envio (1 ida e volta a menos). Se o execute falha, a resposta
+    /// do fetch ja pedido ainda vem atras: e consumida (com prazo curto) para o fio nao ficar
+    /// com resposta orfa; se nao der, o canal e inutilizado. O erro devolvido e o do execute.
+    pub fn execute_and_fetch(
+        &mut self,
+        stmt_handle: i32,
+        trans_handle: i32,
+        params: &[(Vec<u8>, Vec<u8>, bool)],
+        blr: &Vec<u8>,
+        xsqlda: &[XSQLVar],
+    ) -> Result<(Vec<Vec<CellValue>>, bool), Error> {
+        self.op_execute(stmt_handle, trans_handle, params)?;
+        self.op_fetch(stmt_handle, blr)?;
+        if let Err(e) = self.op_response() {
+            if !self.channel.is_failed() && matches!(e, Error::FirebirdError(_)) {
+                self.begin_cleanup();
+                // Erro de SQL do fetch orfao e esperado e descartado; falha de I/O ja marcou o canal.
+                let _ = self.op_response();
+                self.end_cleanup();
+            }
+            return Err(e);
+        }
+        self.op_fetch_response(xsqlda)
     }
 
     pub fn op_detach(&mut self) -> Result<(), Error> {
@@ -1525,12 +1712,19 @@ impl WireProtocol {
                     row.push(CellValue::Null)
                 } else {
                     let ln = if x.io_length() < 0 {
-                        utils::bytes_to_buint32(&self.recv_packets(4)?) as usize
+                        let n = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+                        self.bounded(n, x.sqllen as usize)?
                     } else {
                         x.io_length() as usize
                     };
-                    let raw_value = self.recv_packets_alignment(ln as usize)?;
-                    row.push(x.value(&raw_value)?);
+                    let raw_value = self.recv_packets_alignment(ln)?;
+                    match x.value(&raw_value) {
+                        Ok(v) => row.push(v),
+                        Err(e) => {
+                            self.channel.mark_failed();
+                            return Err(e.into());
+                        }
+                    }
                 }
             }
         }
@@ -1904,4 +2098,272 @@ mod fluxo_de_fio {
             Err(Error::FirebirdError(ref e)) if e.message.contains("chave publica")
         ));
     }
+
+    // ===================== grupo A: canal morto, limites, describe, BLOB, fetch orfao =====================
+
+    fn response_buf(handle: u32, buf: &[u8], status: &[u8]) -> Vec<u8> {
+        let mut v = u32b(OP_RESPONSE);
+        v.extend(u32b(handle));
+        v.extend([0u8; 8]);
+        v.extend(xdr(buf));
+        v.extend_from_slice(status);
+        v.extend(u32b(ISC_ARG_END));
+        v
+    }
+
+    #[test]
+    fn a_dead_channel_refuses_every_operation_before_sending() {
+        let mut wp = wire(Vec::new(), 1);
+        assert!(wp.op_response().is_err());
+        assert!(wp.channel_failed());
+        // Nenhuma operacao publica tenta falar com o canal depois da falha.
+        for result in [wp.op_detach(), wp.op_commit(1), wp.op_rollback(1)] {
+            match result {
+                Err(Error::IoError(e)) => assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe),
+                other => panic!("esperava BrokenPipe: {:?}", other.err()),
+            }
+        }
+        assert!(wp.write_buf.is_empty(), "buffer de saida limpo");
+    }
+
+    #[test]
+    fn a_failed_execute_does_not_leave_the_fetch_response_on_the_wire() {
+        // execute com erro SQL, a resposta do fetch pedido junto (tambem erro) e a seguinte.
+        let mut bytes = response(0, &gds_error());
+        bytes.extend(response(0, &gds_error()));
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        let result = wp.execute_and_fetch(1, 1, &[], &vec![], &[]);
+        assert!(matches!(result, Err(Error::FirebirdError(_))));
+        assert_eq!(wp.op_response().unwrap().0, 9, "resposta orfa do fetch ficou no fio");
+        assert!(!wp.channel_failed());
+    }
+
+    #[test]
+    fn an_orphan_fetch_response_that_never_comes_invalidates_the_channel() {
+        // So o erro do execute; a resposta do fetch nao chega: prazo curto e canal inutilizado.
+        let mut wp = wire(response(0, &gds_error()), 30);
+        let started = Instant::now();
+        assert!(wp.execute_and_fetch(1, 1, &[], &vec![], &[]).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(wp.channel_failed());
+    }
+
+    #[test]
+    fn wire_lengths_above_the_cap_are_refused_before_reading() {
+        // tamanho de texto do status vector
+        let mut status = u32b(ISC_ARG_STRING);
+        status.extend(u32b(0x7fff_ffff));
+        let mut wp = wire(response(0, &status), 3);
+        let started = Instant::now();
+        assert!(matches!(wp.op_response(), Err(Error::FirebirdError(ref e)) if e.message.contains("limite")));
+        assert!(wp.channel_failed());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // tamanho do buffer do op_response
+        let mut bytes = u32b(OP_RESPONSE);
+        bytes.extend(u32b(0));
+        bytes.extend([0u8; 8]);
+        bytes.extend(u32b(0xffff_ffff));
+        let mut wp = wire(bytes, 3);
+        assert!(matches!(wp.op_response(), Err(Error::FirebirdError(ref e)) if e.message.contains("limite")));
+        assert!(wp.channel_failed());
+    }
+
+    fn varying_column(sqllen: i32) -> XSQLVar {
+        let mut x = XSQLVar::new();
+        x.sqltype = SQL_TYPE_VARYING;
+        x.sqllen = sqllen;
+        x
+    }
+
+    #[test]
+    fn a_varchar_longer_than_its_declared_size_is_refused() {
+        let mut bytes = u32b(OP_FETCH_RESPONSE);
+        bytes.extend(u32b(0));
+        bytes.extend(u32b(1));
+        bytes.extend([0u8; 4]); // bitmap de NULL (1 coluna, alinhado)
+        bytes.extend(u32b(100)); // tamanho > sqllen 5
+        let mut wp = wire(bytes, 3);
+        let columns = [varying_column(5)];
+        assert!(matches!(
+            wp.op_fetch_response(&columns),
+            Err(Error::FirebirdError(ref e)) if e.message.contains("limite")
+        ));
+        assert!(wp.channel_failed());
+    }
+
+    #[test]
+    fn a_conversion_error_in_the_middle_of_a_fetch_invalidates_the_channel() {
+        // Coluna ARRAY: o driver nao converte; o resto do quadro ficaria no fio.
+        let mut column = XSQLVar::new();
+        column.sqltype = SQL_TYPE_ARRAY;
+        column.sqllen = 8;
+        let mut bytes = u32b(OP_FETCH_RESPONSE);
+        bytes.extend(u32b(0));
+        bytes.extend(u32b(1));
+        bytes.extend([0u8; 4]);
+        bytes.extend([0u8; 8]);
+        let mut wp = wire(bytes, 3);
+        assert!(matches!(
+            wp.op_fetch_response(&[column]),
+            Err(Error::ValueError(_))
+        ));
+        assert!(wp.channel_failed());
+    }
+
+    // ---- describe (pure) -------------------------------------------------
+    fn item(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        v.extend((value.len() as u16).to_le_bytes());
+        v.extend_from_slice(value);
+        v
+    }
+    fn uint(n: u32) -> Vec<u8> {
+        n.to_le_bytes().to_vec()
+    }
+    fn describe(columns: u32, items: &[Vec<u8>]) -> Vec<u8> {
+        let mut v = item(ISC_INFO_SQL_STMT_TYPE, &uint(1));
+        v.push(ISC_INFO_SQL_SELECT);
+        v.push(ISC_INFO_SQL_DESCRIBE_VARS);
+        v.extend((4u16).to_le_bytes());
+        v.extend(uint(columns));
+        for i in items {
+            v.extend_from_slice(i);
+        }
+        v
+    }
+
+    #[test]
+    fn describe_parses_a_well_formed_buffer() {
+        let buf = describe(
+            1,
+            &[
+                item(ISC_INFO_SQL_SQLDA_SEQ, &uint(1)),
+                item(ISC_INFO_SQL_TYPE, &uint(449)), // VARYING com bit de nulo
+                item(ISC_INFO_SQL_LENGTH, &uint(10)),
+                item(ISC_INFO_SQL_ALIAS, b"NOME"),
+                vec![ISC_INFO_SQL_DESCRIBE_END],
+                vec![ISC_INFO_END],
+            ],
+        );
+        let (stmt_type, columns, next) = parse_describe_first(&buf).unwrap();
+        assert_eq!((stmt_type, next), (1, -1));
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].sqltype, SQL_TYPE_VARYING);
+        assert_eq!((columns[0].sqllen, columns[0].aliasname.as_str()), (10, "NOME"));
+        assert!(validate_columns(&columns).is_ok());
+    }
+
+    #[test]
+    fn describe_truncation_asks_for_the_rest_and_bad_buffers_are_errors_not_panics() {
+        // truncado: pede continuacao a partir do indice 1
+        let truncated = describe(
+            2,
+            &[
+                item(ISC_INFO_SQL_SQLDA_SEQ, &uint(1)),
+                item(ISC_INFO_SQL_TYPE, &uint(496)),
+                vec![ISC_INFO_TRUNCATED],
+            ],
+        );
+        assert_eq!(parse_describe_first(&truncated).unwrap().2, 1);
+        // buffer curto em varios pontos
+        let good = describe(
+            1,
+            &[
+                item(ISC_INFO_SQL_SQLDA_SEQ, &uint(1)),
+                item(ISC_INFO_SQL_TYPE, &uint(496)),
+                vec![ISC_INFO_END],
+            ],
+        );
+        for cut in 0..good.len() - 1 {
+            // nenhum corte pode dar panic; a maioria e erro
+            let _ = parse_describe_first(&good[..cut]);
+        }
+        // indice 0 (item de coluna antes do SQLDA_SEQ), indice alem das colunas, tag desconhecida
+        for bad in [
+            describe(1, &[item(ISC_INFO_SQL_TYPE, &uint(496)), vec![ISC_INFO_END]]),
+            describe(
+                1,
+                &[
+                    item(ISC_INFO_SQL_SQLDA_SEQ, &uint(5)),
+                    item(ISC_INFO_SQL_TYPE, &uint(496)),
+                    vec![ISC_INFO_END],
+                ],
+            ),
+            describe(1, &[vec![200], vec![ISC_INFO_END]]),
+            describe(40000, &[vec![ISC_INFO_END]]),
+        ] {
+            assert!(parse_describe_first(&bad).is_err());
+        }
+        // valor com tamanho absurdo
+        assert!(parse_describe_first(&describe(1, &[item(ISC_INFO_SQL_SQLDA_SEQ, &[1; 9])])).is_err());
+    }
+
+    #[test]
+    fn describe_columns_with_unknown_type_or_huge_length_are_refused_and_invalidate_the_channel() {
+        let mut bad_type = XSQLVar::new();
+        bad_type.sqltype = 9999;
+        assert!(validate_columns(&[bad_type]).is_err());
+        let mut huge = varying_column(70000);
+        assert!(validate_columns(&[huge]).is_err());
+        huge = varying_column(-1);
+        assert!(validate_columns(&[huge]).is_err());
+        assert!(validate_columns(&[varying_column(65535)]).is_ok());
+        // parse_xsqlda marca o canal quando o describe e malformado
+        let mut wp = wire(Vec::new(), 3);
+        assert!(wp.parse_xsqlda(&[ISC_INFO_SQL_STMT_TYPE, 4], 1).is_err());
+        assert!(wp.channel_failed());
+    }
+
+    // ---- BLOB --------------------------------------------------------------
+    #[test]
+    fn blob_error_closes_the_handle_and_restores_the_suspended_buffer() {
+        // open ok (handle 3); get_segment devolve erro SQL; o close_blob de limpeza e respondido;
+        // por fim uma resposta que prova o alinhamento.
+        let mut bytes = response(3, &[]);
+        bytes.extend(response(0, &gds_error()));
+        bytes.extend(response(0, &[])); // resposta do op_close_blob de limpeza
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        wp.write_buf = vec![1, 2, 3];
+        let result = wp.get_blob_segments(&vec![0u8; 8], 1);
+        assert!(matches!(result, Err(Error::FirebirdError(_))));
+        assert_eq!(wp.write_buf, vec![1, 2, 3], "buffer suspenso restaurado");
+        assert_eq!(wp.op_response().unwrap().0, 9, "close_blob nao foi consumido");
+    }
+
+    #[test]
+    fn malformed_blob_segment_and_no_progress_loop_are_errors() {
+        // segmento declara 200 bytes e traz 1
+        let mut bytes = response(3, &[]);
+        bytes.extend(response_buf(0, &[200, 0, b'a'], &[]));
+        let mut wp = wire(bytes, 3);
+        assert!(matches!(
+            wp.get_blob_segments(&vec![0u8; 8], 1),
+            Err(Error::FirebirdError(ref e)) if e.message.contains("truncado")
+        ));
+        // servidor que responde sempre "mais" sem dados: nao prende o laco
+        let mut bytes = response(3, &[]);
+        for _ in 0..40 {
+            bytes.extend(response(0, &[]));
+        }
+        let mut wp = wire(bytes, 3);
+        assert!(matches!(
+            wp.get_blob_segments(&vec![0u8; 8], 1),
+            Err(Error::FirebirdError(ref e)) if e.message.contains("progresso")
+        ));
+    }
+
+    #[test]
+    fn well_formed_blob_is_read_whole() {
+        let mut bytes = response(3, &[]);
+        bytes.extend(response_buf(1, &[3, 0, b'a', b'b', b'c', 2, 0, b'd', b'e'], &[]));
+        bytes.extend(response_buf(2, &[1, 0, b'f'], &[])); // 2 = fim
+        bytes.extend(response(0, &[])); // close
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        assert_eq!(wp.get_blob_segments(&vec![0u8; 8], 1).unwrap(), b"abcdef");
+        assert_eq!(wp.op_response().unwrap().0, 9);
+    }
+
 }

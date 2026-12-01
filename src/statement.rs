@@ -140,7 +140,7 @@ impl Statement<'_> {
 
     fn fetch_records(&self, trans_handle: i32) -> Result<VecDeque<Vec<CellValue>>, Error> {
         let mut rows = VecDeque::new();
-        let blr = self.calc_blr();
+        let blr = self.calc_blr()?;
 
         loop {
             let (rows_segment, more_data) =
@@ -178,7 +178,7 @@ impl Statement<'_> {
 
         if self.stmt_type == ISC_INFO_SQL_STMT_SELECT {
             // Pipeline execute+fetch: sends both ops before reading responses
-            let blr = self.calc_blr();
+            let blr = self.calc_blr()?;
             let (first_batch, more_data) = self.conn._execute_and_fetch(
                 self.trans_handle,
                 self.stmt_handle,
@@ -336,11 +336,26 @@ impl Statement<'_> {
         }
     }
 
-    fn calc_blr(&self) -> Vec<u8> {
+    fn calc_blr(&self) -> Result<Vec<u8>, Error> {
         let ln = self.xsqlda.len() * 2;
         let mut blr: Vec<u8> = vec![5, 2, 4, 0, (ln & 255) as u8, (ln >> 8) as u8];
 
         for x in &self.xsqlda {
+            // Tipo sem descritor BLR (TZ estendido) e erro claro, nunca panic nem BLR errado.
+            let descriptor: Vec<u8> = match x.sqltype {
+                SQL_TYPE_NULL => vec![14, 0, 0],
+                SQL_TYPE_TIMESTAMP_TZ_EX | SQL_TYPE_TIME_TZ_EX => {
+                    return Err(Error::ValueError(ValueError::new(
+                        "tipo com fuso estendido nao e suportado no fetch",
+                    )));
+                }
+                _ => Vec::new(),
+            };
+            if !descriptor.is_empty() {
+                blr.extend(&descriptor);
+                blr.extend(vec![7, 0]);
+                continue;
+            }
             let map = hashmap! {
                 SQL_TYPE_VARYING => vec![37, (x.sqllen & 255) as u8, (x.sqllen >> 8) as u8],
                 SQL_TYPE_TEXT => vec![14, (x.sqllen & 255) as u8, (x.sqllen >> 8) as u8],
@@ -364,12 +379,19 @@ impl Statement<'_> {
                 SQL_TYPE_TIME_TZ => vec![28],
                 SQL_TYPE_TIMESTAMP_TZ => vec![29],
             };
-            blr.extend(&map[&x.sqltype]);
+            match map.get(&x.sqltype) {
+                Some(d) => blr.extend(d),
+                None => {
+                    return Err(Error::ValueError(ValueError::new(
+                        "tipo de coluna sem descritor BLR",
+                    )));
+                }
+            }
             blr.extend(vec![7, 0]);
         }
         blr.extend(vec![255, 76]);
 
-        blr
+        Ok(blr)
     }
 }
 

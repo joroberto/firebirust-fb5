@@ -138,6 +138,15 @@ impl WireChannel {
     /// Marca o canal como inutilizavel (resposta fora do protocolo: o fluxo nao e confiavel).
     pub fn mark_failed(&mut self) {
         self.io_failed = true;
+        // Nada do que sobrou no fio/nos buffers vale mais.
+        self.read_buf.clear();
+    }
+
+    fn dead() -> Error {
+        Error::IoError(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "canal de rede inutilizado por falha anterior",
+        ))
     }
 
     pub fn set_tolerate_timeout(&mut self, tolerate: bool) {
@@ -167,9 +176,13 @@ impl WireChannel {
             return;
         }
         self.io_failed = true;
+        self.read_buf.clear();
     }
 
     pub fn read(&mut self, n: usize) -> Result<Vec<u8>, Error> {
+        if self.io_failed {
+            return Err(Self::dead());
+        }
         let result = self.read_raw(n);
         if let Err(e) = &result {
             self.note_failure(e);
@@ -178,6 +191,9 @@ impl WireChannel {
     }
 
     pub fn write(&mut self, buf: &[u8]) -> Result<(), Error> {
+        if self.io_failed {
+            return Err(Self::dead());
+        }
         let result = self.write_raw(buf);
         if let Err(e) = &result {
             self.note_failure(e);
@@ -186,6 +202,9 @@ impl WireChannel {
     }
 
     pub fn flush(&mut self) -> Result<(), Error> {
+        if self.io_failed {
+            return Err(Self::dead());
+        }
         let result = self.flush_raw();
         if let Err(e) = &result {
             self.note_failure(e);
@@ -204,17 +223,21 @@ impl WireChannel {
         self.compressed
     }
 
-    pub fn set_crypt_key(&mut self, plugin: &[u8], key: &[u8], nonce: &[u8]) {
+    pub fn set_crypt_key(&mut self, plugin: &[u8], key: &[u8], nonce: &[u8]) -> Result<(), Error> {
+        let bad = |m: &'static str| {
+            Error::FirebirdError(crate::error::FirebirdError::new(m, 0))
+        };
         if plugin == b"ChaCha64" || plugin == b"ChaCha" {
             let mut hasher = Sha256::new();
             hasher.update(&key);
             let key = &hasher.finalize().to_vec();
-            self.read_trans = Some(Box::new(ChaCha::new(key, nonce)));
-            self.write_trans = Some(Box::new(ChaCha::new(key, nonce)));
+            self.read_trans = Some(Box::new(ChaCha::new(key, nonce).map_err(bad)?));
+            self.write_trans = Some(Box::new(ChaCha::new(key, nonce).map_err(bad)?));
         } else if plugin == b"Arc4" {
-            self.read_trans = Some(Box::new(Arc4::new(key)));
-            self.write_trans = Some(Box::new(Arc4::new(key)));
+            self.read_trans = Some(Box::new(Arc4::new(key).map_err(bad)?));
+            self.write_trans = Some(Box::new(Arc4::new(key).map_err(bad)?));
         }
+        Ok(())
     }
 
     fn read_raw(&mut self, n: usize) -> Result<Vec<u8>, Error> {

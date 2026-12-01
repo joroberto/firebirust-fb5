@@ -53,6 +53,37 @@ impl XSQLVar {
             aliasname: "".to_string(),
         }
     }
+    /// Tipos que o driver sabe ler (io_length e value) e escrever (BLR) no fetch.
+    pub fn is_supported_type(&self) -> bool {
+        matches!(
+            self.sqltype,
+            SQL_TYPE_TEXT
+                | SQL_TYPE_VARYING
+                | SQL_TYPE_SHORT
+                | SQL_TYPE_LONG
+                | SQL_TYPE_FLOAT
+                | SQL_TYPE_TIME
+                | SQL_TYPE_DATE
+                | SQL_TYPE_DOUBLE
+                | SQL_TYPE_D_FLOAT
+                | SQL_TYPE_TIMESTAMP
+                | SQL_TYPE_BLOB
+                | SQL_TYPE_ARRAY
+                | SQL_TYPE_QUAD
+                | SQL_TYPE_INT64
+                | SQL_TYPE_INT128
+                | SQL_TYPE_TIMESTAMP_TZ
+                | SQL_TYPE_TIME_TZ
+                | SQL_TYPE_TIMESTAMP_TZ_EX
+                | SQL_TYPE_TIME_TZ_EX
+                | SQL_TYPE_DEC64
+                | SQL_TYPE_DEC128
+                | SQL_TYPE_DEC_FIXED
+                | SQL_TYPE_BOOLEAN
+                | SQL_TYPE_NULL
+        )
+    }
+
     pub fn io_length(&self) -> isize {
         if self.sqltype == SQL_TYPE_TEXT {
             self.sqllen as isize
@@ -80,8 +111,11 @@ impl XSQLVar {
                 SQL_TYPE_DEC128=>       16,
                 SQL_TYPE_DEC_FIXED=>    16,
                 SQL_TYPE_BOOLEAN=>      1,
+                SQL_TYPE_D_FLOAT=>      8,
+                SQL_TYPE_NULL=>         0,
             };
-            map[&self.sqltype]
+            // Tipo fora da tabela nao chega aqui: o describe o recusa (`is_supported_type`).
+            map.get(&self.sqltype).copied().unwrap_or(0)
         }
     }
 
@@ -148,6 +182,7 @@ impl XSQLVar {
             } else {
                 CellValue::BlobBinary(raw_value.to_vec())
             }),
+            SQL_TYPE_NULL => Ok(CellValue::Null),
             SQL_TYPE_DEC_FIXED => Ok(CellValue::Decimal(decfloat::decimal_fixed_to_decimal(
                 raw_value,
                 self.sqlscale,

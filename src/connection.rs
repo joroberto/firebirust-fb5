@@ -311,13 +311,12 @@ impl Connection {
         xsqlda: &[XSQLVar],
     ) -> Result<(Vec<Vec<CellValue>>, bool), Error> {
         let mut wp = self.wp.borrow_mut();
-        // Send both ops before reading any response
-        wp.op_execute(stmt_handle, trans_handle, params)?;
-        wp.op_fetch(stmt_handle, blr)?;
-        // Read execute response first
-        wp.op_response()?;
-        // Then read fetch response
-        wp.op_fetch_response(xsqlda)
+        wp.execute_and_fetch(stmt_handle, trans_handle, params, blr, xsqlda)
+    }
+
+    /// A conexao esta inutilizada (falha de I/O ou de protocolo)? Quem a guarda (pool) a descarta.
+    pub fn is_broken(&self) -> bool {
+        self.wp.borrow().channel_failed()
     }
 
     pub(crate) fn _fetch(
