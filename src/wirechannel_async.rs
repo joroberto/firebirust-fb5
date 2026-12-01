@@ -65,6 +65,13 @@ impl WireChannelAsync {
 
         while self.read_buf.len() < n {
             let ln = self.stream.read(&mut input_buf).await?;
+            if ln == 0 {
+                // Fim da conexao: antes o laco rodava para sempre (nada entrava no buffer).
+                return Err(Error::IoError(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Connection closed",
+                )));
+            }
             self.read_buf.extend(input_buf[..ln].iter().copied());
         }
 
@@ -88,5 +95,31 @@ impl WireChannelAsync {
             self.stream.write(buf).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Servidor que fecha a conexao logo: antes o laco de leitura rodava para sempre.
+    #[test]
+    fn closed_connection_is_an_error_not_an_endless_loop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let result = async_std::task::block_on(async_std::future::timeout(
+            std::time::Duration::from_secs(5),
+            async {
+                let mut channel = WireChannelAsync::new("127.0.0.1", port).await?;
+                channel.read(4).await
+            },
+        ));
+        match result {
+            Ok(Err(Error::IoError(e))) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+            other => panic!("esperava UnexpectedEof, veio {:?}", other.map(|r| r.is_ok())),
+        }
     }
 }

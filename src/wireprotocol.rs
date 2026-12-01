@@ -1764,6 +1764,11 @@ impl WireProtocol {
         }
     }
 
+    /// Inutiliza o canal (quem detecta uma falha que o fio nao viu, ou testes).
+    pub(crate) fn mark_channel_failed(&mut self) {
+        self.channel.mark_failed();
+    }
+
     /// O canal ja falhou: nada de enviar/ler limpeza (cada tentativa esperaria um prazo inteiro).
     pub(crate) fn channel_failed(&self) -> bool {
         self.channel.is_failed()

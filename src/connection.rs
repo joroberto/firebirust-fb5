@@ -353,6 +353,11 @@ impl Connection {
         wp.execute_and_fetch(stmt_handle, trans_handle, params, blr, xsqlda)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_break(&self) {
+        self.wp.borrow_mut().mark_channel_failed();
+    }
+
     /// A conexao esta inutilizada (falha de I/O ou de protocolo)? Quem a guarda (pool) a descarta.
     pub fn is_broken(&self) -> bool {
         self.wp.borrow().channel_failed()
@@ -441,12 +446,12 @@ impl Connection {
 }
 
 #[cfg(test)]
-mod tests_tx {
+pub(crate) mod tests_tx {
     use super::*;
     use crate::wireprotocol::fluxo_de_fio::{gds_error, response, response_buf, wire};
     use std::time::{Duration, Instant};
 
-    fn connection(bytes: Vec<u8>) -> Connection {
+    pub(crate) fn connection(bytes: Vec<u8>) -> Connection {
         let (params, options) = ConnParams::from_url("firebird://u:p@127.0.0.1:1/db").unwrap();
         Connection {
             wp: RefCell::new(wire(bytes, 3)),

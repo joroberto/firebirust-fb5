@@ -392,61 +392,7 @@ impl Statement<'_> {
     }
 
     fn calc_blr(&self) -> Result<Vec<u8>, Error> {
-        let ln = self.xsqlda.len() * 2;
-        let mut blr: Vec<u8> = vec![5, 2, 4, 0, (ln & 255) as u8, (ln >> 8) as u8];
-
-        for x in &self.xsqlda {
-            // Tipo sem descritor BLR (TZ estendido) e erro claro, nunca panic nem BLR errado.
-            let descriptor: Vec<u8> = match x.sqltype {
-                SQL_TYPE_NULL => vec![14, 0, 0],
-                SQL_TYPE_TIMESTAMP_TZ_EX | SQL_TYPE_TIME_TZ_EX => {
-                    return Err(Error::ValueError(ValueError::new(
-                        "tipo com fuso estendido nao e suportado no fetch",
-                    )));
-                }
-                _ => Vec::new(),
-            };
-            if !descriptor.is_empty() {
-                blr.extend(&descriptor);
-                blr.extend(vec![7, 0]);
-                continue;
-            }
-            let map = hashmap! {
-                SQL_TYPE_VARYING => vec![37, (x.sqllen & 255) as u8, (x.sqllen >> 8) as u8],
-                SQL_TYPE_TEXT => vec![14, (x.sqllen & 255) as u8, (x.sqllen >> 8) as u8],
-                SQL_TYPE_LONG => vec![8, x.sqlscale as u8],
-                SQL_TYPE_SHORT => vec![7, x.sqlscale as u8],
-                SQL_TYPE_INT64 => vec![16, x.sqlscale as u8],
-                SQL_TYPE_INT128 => vec![26, x.sqlscale as u8],
-                SQL_TYPE_QUAD => vec![9, x.sqlscale as u8],
-                SQL_TYPE_DEC_FIXED => vec![26, x.sqlscale as u8],
-                SQL_TYPE_DOUBLE => vec![27],
-                SQL_TYPE_FLOAT => vec![10],
-                SQL_TYPE_D_FLOAT => vec![11],
-                SQL_TYPE_DATE => vec![12],
-                SQL_TYPE_TIME => vec![13],
-                SQL_TYPE_TIMESTAMP => vec![35],
-                SQL_TYPE_BLOB => vec![9, 0],
-                SQL_TYPE_ARRAY => vec![9, 0],
-                SQL_TYPE_BOOLEAN => vec![23],
-                SQL_TYPE_DEC64 => vec![24],
-                SQL_TYPE_DEC128 => vec![25],
-                SQL_TYPE_TIME_TZ => vec![28],
-                SQL_TYPE_TIMESTAMP_TZ => vec![29],
-            };
-            match map.get(&x.sqltype) {
-                Some(d) => blr.extend(d),
-                None => {
-                    return Err(Error::ValueError(ValueError::new(
-                        "tipo de coluna sem descritor BLR",
-                    )));
-                }
-            }
-            blr.extend(vec![7, 0]);
-        }
-        blr.extend(vec![255, 76]);
-
-        Ok(blr)
+        columns_blr(&self.xsqlda)
     }
 }
 
@@ -454,6 +400,64 @@ impl Drop for Statement<'_> {
     fn drop(&mut self) {
         self.conn._free_statement(self.stmt_handle, DSQL_DROP);
     }
+}
+
+pub(crate) fn columns_blr(xsqlda: &[XSQLVar]) -> Result<Vec<u8>, Error> {
+    let ln = xsqlda.len() * 2;
+    let mut blr: Vec<u8> = vec![5, 2, 4, 0, (ln & 255) as u8, (ln >> 8) as u8];
+
+    for x in xsqlda {
+        // Tipo sem descritor BLR (TZ estendido) e erro claro, nunca panic nem BLR errado.
+        let descriptor: Vec<u8> = match x.sqltype {
+            SQL_TYPE_NULL => vec![14, 0, 0],
+            SQL_TYPE_TIMESTAMP_TZ_EX | SQL_TYPE_TIME_TZ_EX => {
+                return Err(Error::ValueError(ValueError::new(
+                    "tipo com fuso estendido nao e suportado no fetch",
+                )));
+            }
+            _ => Vec::new(),
+        };
+        if !descriptor.is_empty() {
+            blr.extend(&descriptor);
+            blr.extend(vec![7, 0]);
+            continue;
+        }
+        let map = hashmap! {
+            SQL_TYPE_VARYING => vec![37, (x.sqllen & 255) as u8, (x.sqllen >> 8) as u8],
+            SQL_TYPE_TEXT => vec![14, (x.sqllen & 255) as u8, (x.sqllen >> 8) as u8],
+            SQL_TYPE_LONG => vec![8, x.sqlscale as u8],
+            SQL_TYPE_SHORT => vec![7, x.sqlscale as u8],
+            SQL_TYPE_INT64 => vec![16, x.sqlscale as u8],
+            SQL_TYPE_INT128 => vec![26, x.sqlscale as u8],
+            SQL_TYPE_QUAD => vec![9, x.sqlscale as u8],
+            SQL_TYPE_DEC_FIXED => vec![26, x.sqlscale as u8],
+            SQL_TYPE_DOUBLE => vec![27],
+            SQL_TYPE_FLOAT => vec![10],
+            SQL_TYPE_D_FLOAT => vec![11],
+            SQL_TYPE_DATE => vec![12],
+            SQL_TYPE_TIME => vec![13],
+            SQL_TYPE_TIMESTAMP => vec![35],
+            SQL_TYPE_BLOB => vec![9, 0],
+            SQL_TYPE_ARRAY => vec![9, 0],
+            SQL_TYPE_BOOLEAN => vec![23],
+            SQL_TYPE_DEC64 => vec![24],
+            SQL_TYPE_DEC128 => vec![25],
+            SQL_TYPE_TIME_TZ => vec![28],
+            SQL_TYPE_TIMESTAMP_TZ => vec![29],
+        };
+        match map.get(&x.sqltype) {
+            Some(d) => blr.extend(d),
+            None => {
+                return Err(Error::ValueError(ValueError::new(
+                    "tipo de coluna sem descritor BLR",
+                )));
+            }
+        }
+        blr.extend(vec![7, 0]);
+    }
+    blr.extend(vec![255, 76]);
+
+    Ok(blr)
 }
 
 #[cfg(test)]

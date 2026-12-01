@@ -70,6 +70,7 @@ impl StatementAsync<'_> {
     pub(crate) fn bind_parameters(&mut self, params: &[&dyn ToSqlParam]) -> Result<(), Error> {
         self.params = Vec::new();
         for p in params.iter() {
+            p.validate()?;
             self.params.push(p.to_value_blr_isnull());
         }
         Ok(())
@@ -81,13 +82,14 @@ impl StatementAsync<'_> {
     }
 
     pub(crate) fn put_parameter<T: ToSqlParam>(&mut self, param: T) -> Result<(), Error> {
+        param.validate()?;
         self.params.push(param.to_value_blr_isnull());
         Ok(())
     }
 
     async fn fetch_records(&self, trans_handle: i32) -> Result<VecDeque<Vec<CellValue>>, Error> {
         let mut rows = VecDeque::new();
-        let blr = self.calc_blr();
+        let blr = self.calc_blr()?;
 
         loop {
             let (rows_segment, more_data) = self
@@ -104,12 +106,13 @@ impl StatementAsync<'_> {
             for cell in row.iter_mut() {
                 match cell {
                     CellValue::BlobBinary(blob_id) => {
-                        let blob = self.conn._get_blob_segments(&blob_id, trans_handle).await;
-                        *cell = CellValue::BlobBinary(blob.unwrap());
+                        // Falha de leitura do BLOB e erro do chamador: nunca vira valor vazio nem panic.
+                        let blob = self.conn._get_blob_segments(&blob_id, trans_handle).await?;
+                        *cell = CellValue::BlobBinary(blob);
                     }
                     CellValue::BlobText(blob_id) => {
-                        let blob = self.conn._get_blob_segments(&blob_id, trans_handle).await;
-                        *cell = CellValue::BlobText(blob.unwrap());
+                        let blob = self.conn._get_blob_segments(&blob_id, trans_handle).await?;
+                        *cell = CellValue::BlobText(blob);
                     }
                     _ => {}
                 }
@@ -123,9 +126,9 @@ impl StatementAsync<'_> {
         params.__bind_in_async(self)?;
         let mut rows: VecDeque<Vec<CellValue>> = VecDeque::new();
 
-        if self.stmt_type == ISC_INFO_SQL_STMT_SELECT {
+        if super::statement::opens_cursor(self.stmt_type) {
             // Pipeline execute+fetch: sends both ops before reading responses
-            let blr = self.calc_blr();
+            let blr = self.calc_blr()?;
             let (first_batch, more_data) = self.conn._execute_and_fetch(
                 self.trans_handle,
                 self.stmt_handle,
@@ -148,12 +151,12 @@ impl StatementAsync<'_> {
                 for cell in row.iter_mut() {
                     match cell {
                         CellValue::BlobBinary(blob_id) => {
-                            let blob = self.conn._get_blob_segments(&blob_id, self.trans_handle).await;
-                            *cell = CellValue::BlobBinary(blob.unwrap_or_default());
+                            let blob = self.conn._get_blob_segments(&blob_id, self.trans_handle).await?;
+                            *cell = CellValue::BlobBinary(blob);
                         }
                         CellValue::BlobText(blob_id) => {
-                            let blob = self.conn._get_blob_segments(&blob_id, self.trans_handle).await;
-                            *cell = CellValue::BlobText(blob.unwrap_or_default());
+                            let blob = self.conn._get_blob_segments(&blob_id, self.trans_handle).await?;
+                            *cell = CellValue::BlobText(blob);
                         }
                         _ => {}
                     }
@@ -228,40 +231,8 @@ impl StatementAsync<'_> {
         }
     }
 
-    fn calc_blr(&self) -> Vec<u8> {
-        let ln = self.xsqlda.len() * 2;
-        let mut blr: Vec<u8> = vec![5, 2, 4, 0, (ln & 255) as u8, (ln >> 8) as u8];
-
-        for x in &self.xsqlda {
-            let map = hashmap! {
-                SQL_TYPE_VARYING => vec![37, (x.sqllen & 255) as u8, (x.sqllen >> 8) as u8],
-                SQL_TYPE_TEXT => vec![14, (x.sqllen & 255) as u8, (x.sqllen >> 8) as u8],
-                SQL_TYPE_LONG => vec![8, x.sqlscale as u8],
-                SQL_TYPE_SHORT => vec![7, x.sqlscale as u8],
-                SQL_TYPE_INT64 => vec![16, x.sqlscale as u8],
-                SQL_TYPE_INT128 => vec![26, x.sqlscale as u8],
-                SQL_TYPE_QUAD => vec![9, x.sqlscale as u8],
-                SQL_TYPE_DEC_FIXED => vec![26, x.sqlscale as u8],
-                SQL_TYPE_DOUBLE => vec![27],
-                SQL_TYPE_FLOAT => vec![10],
-                SQL_TYPE_D_FLOAT => vec![11],
-                SQL_TYPE_DATE => vec![12],
-                SQL_TYPE_TIME => vec![13],
-                SQL_TYPE_TIMESTAMP => vec![35],
-                SQL_TYPE_BLOB => vec![9, 0],
-                SQL_TYPE_ARRAY => vec![9, 0],
-                SQL_TYPE_BOOLEAN => vec![23],
-                SQL_TYPE_DEC64 => vec![24],
-                SQL_TYPE_DEC128 => vec![25],
-                SQL_TYPE_TIME_TZ => vec![28],
-                SQL_TYPE_TIMESTAMP_TZ => vec![29],
-            };
-            blr.extend(&map[&x.sqltype]);
-            blr.extend(vec![7, 0]);
-        }
-        blr.extend(vec![255, 76]);
-
-        blr
+    fn calc_blr(&self) -> Result<Vec<u8>, Error> {
+        super::statement::columns_blr(&self.xsqlda)
     }
 }
 

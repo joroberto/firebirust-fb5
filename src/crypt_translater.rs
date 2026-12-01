@@ -43,7 +43,7 @@ fn quaterround_u32(state: &mut [u32; 16], i: usize, j: usize, k: usize, l: usize
     state[l] = d;
 }
 
-pub(crate) trait CryptTranslator {
+pub(crate) trait CryptTranslator: Send {
     fn translate(&mut self, plain: &[u8]) -> Vec<u8>;
 }
 

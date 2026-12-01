@@ -128,10 +128,15 @@ impl PoolOptions {
     }
 }
 
+/// Como o pool abre uma conexao (o padrao e `Connection::connect`); trocavel nos testes.
+type Connector = Arc<dyn Fn(&str) -> Result<Connection, Error> + Send + Sync>;
+
 /// Internal struct representing a pooled connection with metadata
 struct PooledConnection {
     conn: Connection,
+    /// Instante em que a conexao foi ABERTA (a devolucao nao o renova).
     created_at: Instant,
+    /// Versao de invalidacao vigente quando a conexao foi aberta.
     version: u64,
 }
 
@@ -139,7 +144,7 @@ struct PooledConnection {
 struct PoolState {
     /// Queue of available connections (FIFO)
     available: VecDeque<PooledConnection>,
-    /// Number of connections currently in use
+    /// Conexoes emprestadas + vagas reservadas para conexoes sendo abertas (nunca passa de max_size)
     in_use: usize,
     /// Version counter for invalidation (incremented on invalidate())
     invalidate_version: u64,
@@ -157,6 +162,7 @@ pub struct ConnectionPool {
     state: Mutex<PoolState>,
     /// Condition variable signaled when a connection becomes available
     available_cond: Condvar,
+    connector: Connector,
 }
 
 impl ConnectionPool {
@@ -171,6 +177,14 @@ impl ConnectionPool {
     ///
     /// An Arc-wrapped ConnectionPool ready for use across threads
     pub fn new(conn_string: &str, options: PoolOptions) -> Result<Arc<Self>, Error> {
+        Self::with_connector(conn_string, options, Arc::new(|s: &str| Connection::connect(s)))
+    }
+
+    pub(crate) fn with_connector(
+        conn_string: &str,
+        options: PoolOptions,
+        connector: Connector,
+    ) -> Result<Arc<Self>, Error> {
         let pool = Arc::new(Self {
             conn_string: conn_string.to_string(),
             options: options.clone(),
@@ -181,27 +195,40 @@ impl ConnectionPool {
                 closed: false,
             }),
             available_cond: Condvar::new(),
+            connector,
         });
 
         // Pre-create minimum connections
         for _ in 0..options.min_size {
-            let conn = Connection::connect(&pool.conn_string)?;
+            let conn = (pool.connector)(&pool.conn_string)?;
             let mut state = pool.state.lock().unwrap();
+            let version = state.invalidate_version;
             state.available.push_back(PooledConnection {
                 conn,
                 created_at: Instant::now(),
-                version: 0,
+                version,
             });
         }
 
         Ok(pool)
     }
 
+    fn guard(self: &Arc<Self>, conn: Connection, created_at: Instant, version: u64) -> PoolGuard {
+        PoolGuard {
+            pool: Arc::clone(self),
+            conn: Some(conn),
+            created_at,
+            version,
+        }
+    }
+
     /// Get a connection from the pool
     ///
     /// This method will:
-    /// 1. Try to return an existing available connection
-    /// 2. Create a new connection if under max_size
+    /// 1. Try to return an existing available connection (descartando as vencidas, invalidadas
+    ///    ou quebradas)
+    /// 2. Reserve a slot and create a new connection if under max_size (a vaga e reservada ANTES
+    ///    de abrir, entao nunca passa de max_size)
     /// 3. Wait for a connection to become available (up to acquire_timeout)
     ///
     /// # Returns
@@ -212,117 +239,144 @@ impl ConnectionPool {
         let deadline = Instant::now() + timeout;
 
         loop {
-            // Check if pool is closed
-            {
-                let state = self.state.lock().unwrap();
+            // 1. Conexao existente: pega a primeira que ainda serve, ja contando como emprestada.
+            let candidate = {
+                let mut state = self.state.lock().unwrap();
                 if state.closed {
                     return Err(Error::PoolError("Pool is closed".to_string()));
                 }
+                let mut found = None;
+                while let Some(pooled) = state.available.pop_front() {
+                    if self.is_valid(&pooled, state.invalidate_version) {
+                        state.in_use += 1;
+                        found = Some(pooled);
+                        break;
+                    }
+                    // vencida/invalidada/quebrada: descartada
+                }
+                found
+            };
+            if let Some(mut pooled) = candidate {
+                if self.options.validate && !Self::ping(&mut pooled.conn) {
+                    self.release_slot();
+                    continue;
+                }
+                return Ok(self.guard(pooled.conn, pooled.created_at, pooled.version));
             }
 
-            // Try to get an existing connection
-            if let Some(conn) = self.try_get_available()? {
-                return Ok(PoolGuard {
-                    pool: Arc::clone(self),
-                    conn: Some(conn),
-                });
+            // 2. Vaga nova: reservada sob a trava, conexao aberta fora dela.
+            let reserved = {
+                let mut state = self.state.lock().unwrap();
+                if state.closed {
+                    return Err(Error::PoolError("Pool is closed".to_string()));
+                }
+                if state.available.len() + state.in_use < self.options.max_size {
+                    state.in_use += 1;
+                    Some(state.invalidate_version)
+                } else {
+                    None
+                }
+            };
+            if let Some(version) = reserved {
+                return match (self.connector)(&self.conn_string) {
+                    Ok(conn) => Ok(self.guard(conn, Instant::now(), version)),
+                    Err(e) => {
+                        // A abertura falhou: a vaga reservada volta.
+                        self.release_slot();
+                        Err(e)
+                    }
+                };
             }
 
-            // Try to create a new connection
-            if let Some(conn) = self.try_create_new()? {
-                return Ok(PoolGuard {
-                    pool: Arc::clone(self),
-                    conn: Some(conn),
-                });
+            // 3. Espera: a conferencia de capacidade e a espera na MESMA trava (sem perder o aviso).
+            let state = self.state.lock().unwrap();
+            if state.closed {
+                return Err(Error::PoolError("Pool is closed".to_string()));
             }
-
-            // Wait for a connection to become available
+            if !state.available.is_empty()
+                || state.available.len() + state.in_use < self.options.max_size
+            {
+                continue;
+            }
             if Instant::now() >= deadline {
                 return Err(Error::PoolTimeout);
             }
-
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let state = self.state.lock().unwrap();
             let _ = self.available_cond.wait_timeout(state, remaining).unwrap();
         }
     }
 
-    /// Try to get an available connection from the pool
-    fn try_get_available(&self) -> Result<Option<Connection>, Error> {
+    /// Devolve uma vaga (conexao descartada, aberta sem sucesso ou retirada com `take`).
+    fn release_slot(&self) {
         let mut state = self.state.lock().unwrap();
-
-        while let Some(pooled) = state.available.pop_front() {
-            // Check if connection is still valid
-            if self.is_valid(&pooled, state.invalidate_version) {
-                state.in_use += 1;
-                return Ok(Some(pooled.conn));
-            }
-            // Connection invalid, discard and try next
-        }
-
-        Ok(None)
+        state.in_use = state.in_use.saturating_sub(1);
+        self.available_cond.notify_one();
     }
 
-    /// Try to create a new connection if under max_size
-    fn try_create_new(&self) -> Result<Option<Connection>, Error> {
-        let can_create = {
-            let state = self.state.lock().unwrap();
-            let total = state.available.len() + state.in_use;
-            total < self.options.max_size
-        };
-
-        if can_create {
-            let conn = Connection::connect(&self.conn_string)?;
-            let mut state = self.state.lock().unwrap();
-            state.in_use += 1;
-            return Ok(Some(conn));
-        }
-
-        Ok(None)
+    fn expired(&self, created_at: Instant) -> bool {
+        self.options.connection_lifetime > 0
+            && created_at.elapsed() > Duration::from_secs(self.options.connection_lifetime)
     }
 
     /// Check if a pooled connection is still valid
     fn is_valid(&self, pooled: &PooledConnection, current_version: u64) -> bool {
-        // Check lifetime
-        if self.options.connection_lifetime > 0 {
-            let age = pooled.created_at.elapsed().as_secs();
-            if age > self.options.connection_lifetime {
-                return false;
-            }
-        }
+        // Conexao inutilizada por falha de I/O ou de protocolo nunca e reaproveitada.
+        !pooled.conn.is_broken()
+            && !self.expired(pooled.created_at)
+            && pooled.version >= current_version
+    }
 
-        // Check invalidation version
-        if pooled.version < current_version {
+    /// Validacao ativa (`validate = true`): um SELECT trivial numa transacao so de leitura.
+    fn ping(conn: &mut Connection) -> bool {
+        use super::transaction::{IsolationLevel, TransactionOptions};
+        if conn.is_broken() {
             return false;
         }
-
-        // Optional validation (could be extended to do a ping/SELECT 1)
-        if self.options.validate {
-            // For now, we just check the version
-            // TODO: Implement actual connection validation (e.g., SELECT 1 FROM RDB$DATABASE)
-        }
-
-        true
+        let ok = (|| -> Result<(), Error> {
+            let options = TransactionOptions::new()
+                .isolation_level(IsolationLevel::ReadCommittedReadOnly)
+                .read_only(true);
+            let mut transaction = conn.transaction_with_options(options)?;
+            {
+                let mut statement = transaction.prepare("SELECT 1 FROM RDB$DATABASE")?;
+                statement.query(())?.count();
+            }
+            transaction.commit()
+        })()
+        .is_ok();
+        ok && !conn.is_broken()
     }
 
     /// Return a connection to the pool
-    fn return_connection(&self, conn: Connection) {
-        let mut state = self.state.lock().unwrap();
-        state.in_use = state.in_use.saturating_sub(1);
+    fn return_connection(&self, conn: Connection, created_at: Instant, version: u64) {
+        let discarded;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.in_use = state.in_use.saturating_sub(1);
 
-        // Only return to pool if not closed and under max_size
-        if !state.closed && state.available.len() < self.options.max_size {
-            let version = state.invalidate_version;
-            state.available.push_back(PooledConnection {
-                conn,
-                created_at: Instant::now(),
-                version,
-            });
+            // Volta ao pool so se: aberto, sem falha, nao invalidado enquanto emprestada, dentro
+            // do tempo de vida (contado da ABERTURA) e com espaco.
+            let keep = !state.closed
+                && !conn.is_broken()
+                && version >= state.invalidate_version
+                && !self.expired(created_at)
+                && state.available.len() < self.options.max_size;
+            if keep {
+                state.available.push_back(PooledConnection {
+                    conn,
+                    created_at,
+                    version,
+                });
+                discarded = None;
+            } else {
+                discarded = Some(conn);
+            }
+
+            // Notify waiting threads
+            self.available_cond.notify_one();
         }
-        // else: connection is dropped
-
-        // Notify waiting threads
-        self.available_cond.notify_one();
+        // O detach da conexao descartada fica fora da trava.
+        drop(discarded);
     }
 
     /// Invalidate all pooled connections
@@ -338,17 +392,26 @@ impl ConnectionPool {
     ///
     /// Connections currently in use are not affected.
     pub fn clear(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.invalidate_version += 1;
-        state.available.clear();
+        let cleared = {
+            let mut state = self.state.lock().unwrap();
+            state.invalidate_version += 1;
+            let cleared: Vec<_> = state.available.drain(..).collect();
+            self.available_cond.notify_all();
+            cleared
+        };
+        drop(cleared);
     }
 
     /// Close the pool, preventing new connections from being acquired
     pub fn close(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.closed = true;
-        state.available.clear();
-        self.available_cond.notify_all();
+        let cleared = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            let cleared: Vec<_> = state.available.drain(..).collect();
+            self.available_cond.notify_all();
+            cleared
+        };
+        drop(cleared);
     }
 
     /// Get the current number of available connections
@@ -375,6 +438,8 @@ impl ConnectionPool {
 pub struct PoolGuard {
     pool: Arc<ConnectionPool>,
     conn: Option<Connection>,
+    created_at: Instant,
+    version: u64,
 }
 
 impl PoolGuard {
@@ -386,16 +451,19 @@ impl PoolGuard {
     /// Take ownership of the connection, preventing it from being returned to the pool
     ///
     /// This is useful when you need to keep the connection beyond the guard's lifetime.
-    /// Note: The connection will NOT be returned to the pool.
+    /// Note: The connection will NOT be returned to the pool, but its slot is (the pool
+    /// can open another one in its place).
     pub fn take(mut self) -> Connection {
-        self.conn.take().expect("Connection was already taken")
+        let conn = self.conn.take().expect("Connection was already taken");
+        self.pool.release_slot();
+        conn
     }
 }
 
 impl Drop for PoolGuard {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            self.pool.return_connection(conn);
+            self.pool.return_connection(conn, self.created_at, self.version);
         }
     }
 }
@@ -443,5 +511,106 @@ mod tests {
         assert_eq!(options.connection_lifetime, 0);
         assert!(!options.validate);
         assert_eq!(options.acquire_timeout, 30);
+    }
+}
+
+#[cfg(test)]
+mod tests_behavior {
+    use super::*;
+    use crate::connection::tests_tx::connection;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn pool_with(options: PoolOptions, delay_ms: u64) -> (Arc<ConnectionPool>, Arc<AtomicUsize>) {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let counter = opened.clone();
+        let connector: Connector = Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Ok(connection(Vec::new()))
+        });
+        (ConnectionPool::with_connector("firebird://u:p@h/db", options, connector).unwrap(), opened)
+    }
+
+    #[test]
+    fn concurrent_gets_never_open_more_than_max_size() {
+        let (pool, opened) = pool_with(PoolOptions::new().max_size(3).acquire_timeout(1), 60);
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let pool = pool.clone();
+                std::thread::spawn(move || {
+                    let guard = pool.get();
+                    // segura a conexao ate todas as threads tentarem
+                    std::thread::sleep(Duration::from_millis(1500));
+                    guard.is_ok()
+                })
+            })
+            .collect();
+        let granted = handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+        assert_eq!(granted, 3);
+        assert_eq!(opened.load(Ordering::SeqCst), 3, "a corrida abriu conexao alem do max_size");
+        assert!(pool.total_count() <= 3);
+    }
+
+    #[test]
+    fn take_returns_the_slot_and_a_failed_open_frees_its_reservation() {
+        let (pool, opened) = pool_with(PoolOptions::new().max_size(1).acquire_timeout(1), 0);
+        let taken = pool.get().unwrap().take();
+        assert_eq!(pool.in_use_count(), 0, "take() deixou a vaga presa");
+        let second = pool.get().unwrap(); // abre outra no lugar
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+        drop(second);
+        drop(taken);
+        // conexao que falha ao abrir devolve a vaga reservada
+        let fails: Connector = Arc::new(|_| Err(Error::PoolError("sem servidor".into())));
+        let pool = ConnectionPool::with_connector("x", PoolOptions::new().max_size(1), fails).unwrap();
+        assert!(pool.get().is_err());
+        assert_eq!(pool.in_use_count(), 0);
+        assert!(pool.get().is_err()); // nao ficou "cheio"
+    }
+
+    #[test]
+    fn broken_or_invalidated_connections_are_not_reused() {
+        let (pool, opened) = pool_with(PoolOptions::new().max_size(2), 0);
+        // quebrada durante o uso: nao volta ao pool
+        let guard = pool.get().unwrap();
+        guard.test_break();
+        drop(guard);
+        assert_eq!(pool.available_count(), 0);
+        assert_eq!(pool.in_use_count(), 0);
+        // boa: volta e e reaproveitada
+        drop(pool.get().unwrap());
+        assert_eq!(pool.available_count(), 1);
+        drop(pool.get().unwrap());
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+        // invalidada ENQUANTO emprestada: descartada na devolucao
+        let guard = pool.get().unwrap();
+        pool.invalidate();
+        drop(guard);
+        assert_eq!(pool.available_count(), 0);
+        // quebrada enquanto parada no pool: descartada ao pegar
+        let guard = pool.get().unwrap();
+        drop(guard);
+        let before = opened.load(Ordering::SeqCst);
+        {
+            let state = pool.state.lock().unwrap();
+            state.available[0].conn.test_break();
+        }
+        let again = pool.get().unwrap();
+        assert_eq!(opened.load(Ordering::SeqCst), before + 1);
+        drop(again);
+    }
+
+    #[test]
+    fn returning_a_connection_does_not_renew_its_lifetime() {
+        let (pool, opened) = pool_with(PoolOptions::new().max_size(1).connection_lifetime(1), 0);
+        drop(pool.get().unwrap());
+        std::thread::sleep(Duration::from_millis(700));
+        drop(pool.get().unwrap()); // devolver nao zera o relogio
+        std::thread::sleep(Duration::from_millis(700));
+        // 1,4 s desde a abertura: vencida, abre outra
+        drop(pool.get().unwrap());
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
     }
 }

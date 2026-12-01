@@ -527,8 +527,14 @@ impl WireProtocolAsync {
             more_data = more_data2;
             let mut i: usize = 0;
             while i < buf.len() {
-                let ln: usize = utils::bytes_to_uint16(&buf[i..i + 2]) as usize;
-                blob.write(&buf[i + 2..i + 2 + ln]).await?;
+                let ln = match buf.get(i..i + 2) {
+                    Some(h) => utils::bytes_to_uint16(h) as usize,
+                    None => return Err(Error::ValueError(super::error::ValueError::new("segmento de BLOB truncado"))),
+                };
+                let Some(segment) = buf.get(i + 2..i + 2 + ln) else {
+                    return Err(Error::ValueError(super::error::ValueError::new("segmento de BLOB truncado")));
+                };
+                blob.write(segment).await?;
                 i += ln + 2;
             }
         }
