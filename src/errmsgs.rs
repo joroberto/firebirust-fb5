@@ -1494,5 +1494,14 @@ pub fn error_message_by_id(id: u32) -> &'static str {
          337182759=> r#"parameter "@1" is incompatible with action "@2"\n"#,
          337182760=> r#"mandatory switch "@1" is missing\n"#,
     };
-    map[&id]
+    // Codigo que a tabela (gerada em 2020) nao conhece, comum no Firebird 4/5: nunca panic.
+    map.get(&id)
+        .copied()
+        .unwrap_or("erro desconhecido do Firebird (codigo ausente na tabela de mensagens)\n")
+}
+
+#[test]
+fn unknown_gds_code_has_a_message_instead_of_a_panic() {
+    assert!(error_message_by_id(335544321).starts_with("arithmetic exception"));
+    assert!(error_message_by_id(4_000_000_000).contains("desconhecido"));
 }

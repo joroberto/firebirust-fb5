@@ -280,3 +280,66 @@ fn test_srp() {
     );
     assert_eq!(&server_key, &client_key);
 }
+
+/// Regressao: `(B - k*g^x) % N` com B < k*g^x (cerca de metade das conexoes) fica negativo
+/// com o `%` de resto com sinal, e com expoente `a + u*x` impar o `modpow` poderia sair
+/// negativo (panic em `big_int_to_bytes`). `modpow` do num-bigint 0.2.6 normaliza pelo sinal
+/// do modulo; este teste fixa o caso B < kgx e expoente impar e compara com a conta
+/// normalizada a mao (diff + N).
+#[test]
+fn test_client_session_with_b_below_kgx_and_odd_exponent() {
+    let (prime, g, k) = get_prime();
+    let (user, password) = ("SYSDBA", "masterkey");
+    let salt = [7u8; 32];
+    let x = get_user_hash(&salt, user, password);
+    let kgx = (&k * g.modpow(&x, &prime)) % &prime;
+    let key_public_b = &kgx - BigInt::from(12345u32);
+    assert!(key_public_b.sign() == num_bigint::Sign::Plus && key_public_b < kgx);
+    let key_public_a = g.modpow(&BigInt::from(99u32), &prime);
+    let u = get_scramble(&key_public_a, &key_public_b);
+    let ux = (&u * &x) % &prime;
+    // Escolhe o segredo privado de A para que o expoente seja impar.
+    let mut key_private_a = BigInt::from(1u32);
+    let aux = loop {
+        let aux = (&key_private_a + &ux) % &prime;
+        if aux.to_bytes_be().1.last().is_some_and(|b| b % 2 == 1) {
+            break aux;
+        }
+        key_private_a += 1;
+    };
+    // Conta de referencia com a diferenca levada para [0, N).
+    let diff = ((&key_public_b - &kgx) % &prime + &prime) % &prime;
+    let expected = utils::big_int_to_sha1(&diff.modpow(&aux, &prime));
+    let key = get_client_session(
+        user,
+        password,
+        &salt,
+        &key_public_a,
+        &key_public_b,
+        &key_private_a,
+    );
+    assert_eq!(key, expected);
+}
+
+/// Cliente e servidor chegam ao mesmo segredo em muitas rodadas aleatorias (o
+/// `test_srp` acima roda uma so e passaria por sorte na metade das vezes).
+#[test]
+fn test_srp_many_random_rounds() {
+    for _ in 0..200 {
+        let salt = get_salt();
+        let v = get_verifier("SYSDBA", "masterkey", &salt);
+        let (a_pub, a_priv) = get_client_seed();
+        let (b_pub, b_priv) = get_server_seed(&v);
+        let server = get_server_session("SYSDBA", "masterkey", &salt, &a_pub, &b_pub, &b_priv);
+        let (_, client) = get_client_proof(
+            "SYSDBA",
+            "masterkey",
+            &salt,
+            &a_pub,
+            &b_pub,
+            &a_priv,
+            "Srp256",
+        );
+        assert_eq!(server, client);
+    }
+}

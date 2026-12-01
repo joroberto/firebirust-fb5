@@ -307,6 +307,18 @@ pub fn big_uint_from_string(s: &[u8]) -> BigUint {
     BigUint::parse_bytes(s, 10).unwrap()
 }
 
+/// Zera o conteudo de uma `String` (melhor esforco: escrita volatil, para o compilador nao a
+/// descartar) e a deixa vazia.
+pub fn wipe_string(s: &mut String) {
+    // SAFETY: so escreve bytes zero (UTF-8 valido) dentro do buffer ja alocado da String.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
 pub fn big_int_to_bytes(i: &BigInt) -> Vec<u8> {
     assert_eq!(i.sign(), Sign::Plus);
     let (_, v) = i.to_bytes_be();

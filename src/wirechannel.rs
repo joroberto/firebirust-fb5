@@ -27,10 +27,14 @@ use digest::Digest;
 use sha2::Sha256;
 use std::collections::VecDeque;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 pub struct WireChannel {
     stream: TcpStream,  // Keep reference for timeout control
+    /// Prazo de leitura/escrita configurado na conexao (None = sem prazo); um
+    /// `set_read_timeout` temporario volta para este valor, nao para "sem prazo".
+    socket_timeout: Option<Duration>,
     reader: BufReader<TcpStream>,
     writer: BufWriter<TcpStream>,
     read_buf: VecDeque<u8>,  // VecDeque for O(1) pop_front
@@ -41,8 +45,38 @@ pub struct WireChannel {
 }
 
 impl WireChannel {
-    pub fn new(host: &str, port: u16) -> Result<WireChannel, Error> {
-        let stream = TcpStream::connect(format!("{}:{}", host, port))?;
+    /// `connect_timeout`: prazo por endereco para abrir o TCP; `socket_timeout`: prazo de cada
+    /// leitura e escrita no socket (None = comportamento antigo, sem prazo). Ambos opcionais
+    /// pela URL (`?connect_timeout=15&socket_timeout=30`, em segundos).
+    pub fn new(
+        host: &str,
+        port: u16,
+        connect_timeout: Option<Duration>,
+        socket_timeout: Option<Duration>,
+    ) -> Result<WireChannel, Error> {
+        let stream = match connect_timeout {
+            None => TcpStream::connect(format!("{}:{}", host, port))?,
+            Some(limit) => {
+                let mut last: Option<std::io::Error> = None;
+                let mut connected = None;
+                for address in format!("{}:{}", host, port).to_socket_addrs()? {
+                    match TcpStream::connect_timeout(&address, limit) {
+                        Ok(s) => {
+                            connected = Some(s);
+                            break;
+                        }
+                        Err(e) => last = Some(e),
+                    }
+                }
+                connected.ok_or_else(|| {
+                    last.unwrap_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "no address resolved")
+                    })
+                })?
+            }
+        };
+        stream.set_read_timeout(socket_timeout)?;
+        stream.set_write_timeout(socket_timeout)?;
         // CRITICAL: Disable Nagle's algorithm for low-latency operations
         stream.set_nodelay(true)?;
         // Buffer size matching fbclient's MAX_DATA_HW (32KB)
@@ -51,6 +85,7 @@ impl WireChannel {
         let writer = BufWriter::with_capacity(BUFFER_SIZE, stream.try_clone()?);
         Ok(WireChannel {
             stream,
+            socket_timeout,
             reader,
             writer,
             read_buf: VecDeque::with_capacity(BUFFER_SIZE),
@@ -64,6 +99,12 @@ impl WireChannel {
     /// Set read timeout for the underlying socket
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> Result<(), Error> {
         self.stream.set_read_timeout(timeout)?;
+        Ok(())
+    }
+
+    /// Volta ao prazo de leitura da conexao (depois de um `set_read_timeout` temporario).
+    pub fn restore_read_timeout(&self) -> Result<(), Error> {
+        self.stream.set_read_timeout(self.socket_timeout)?;
         Ok(())
     }
 
@@ -153,5 +194,65 @@ impl WireChannel {
     pub fn flush(&mut self) -> Result<(), Error> {
         self.writer.flush()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod prazo_e_protocolo {
+    use crate::{Connection, Error};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Servidor que aceita, le o pedido de conexao e depois so executa `reply`.
+    fn fake_server(reply: impl FnOnce(&mut std::net::TcpStream) + Send + 'static) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                reply(&mut stream);
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn socket_timeout_turns_a_silent_server_into_an_error() {
+        // O servidor recebe o pedido e nunca responde (rede meio aberta).
+        let port = fake_server(|_stream| thread::sleep(Duration::from_secs(8)));
+        let started = Instant::now();
+        let result = Connection::connect(&format!(
+            "firebird://u:p@127.0.0.1:{port}/db?connect_timeout=2&socket_timeout=1"
+        ));
+        assert!(matches!(result, Err(Error::IoError(_))));
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn unsupported_auth_plugin_is_an_error_not_a_panic() {
+        // op_accept_data com plugin "Foo": antes era `assert!` (panic).
+        let port = fake_server(|stream| {
+            let mut reply = Vec::new();
+            reply.extend_from_slice(&94u32.to_be_bytes()); // op_accept_data
+            reply.extend_from_slice(&[0, 0, 0, 17]); // 3 bytes + versao de protocolo
+            reply.extend_from_slice(&1u32.to_be_bytes()); // arquitetura
+            reply.extend_from_slice(&5u32.to_be_bytes()); // tipo aceito (lazy send)
+            reply.extend_from_slice(&0u32.to_be_bytes()); // dados de autenticacao: vazio
+            reply.extend_from_slice(&3u32.to_be_bytes()); // nome do plugin
+            reply.extend_from_slice(b"Foo\0");
+            reply.extend_from_slice(&0u32.to_be_bytes()); // nao autenticado
+            reply.extend_from_slice(&0u32.to_be_bytes()); // sem chaves
+            let _ = stream.write_all(&reply);
+            thread::sleep(Duration::from_secs(2));
+        });
+        let result = Connection::connect(&format!("firebird://u:p@127.0.0.1:{port}/db?socket_timeout=3"));
+        match result {
+            Err(Error::FirebirdError(e)) => assert!(e.message.contains("plugin")),
+            Err(other) => panic!("outro erro: {other:?}"),
+            Ok(_) => panic!("conectou"),
+        }
     }
 }

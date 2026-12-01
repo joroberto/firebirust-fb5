@@ -44,7 +44,7 @@ pub struct Connection {
 
 impl Connection {
     pub fn connect(conn_string: &str) -> Result<Connection, Error> {
-        let (conn_params, conn_options) = ConnParams::from_url(conn_string)?;
+        let (mut conn_params, conn_options) = ConnParams::from_url(conn_string)?;
         let mut wp = WireProtocol::new(&conn_params, &conn_options)?;
         let (client_public, client_secret) = srp::get_client_seed();
         wp.op_connect(
@@ -70,6 +70,8 @@ impl Connection {
         )?;
         let (db_handle, _, _) = wp.op_response()?;
         wp.db_handle = db_handle;
+        // A senha so serve ate aqui; a Connection nao a usa de novo.
+        utils::wipe_string(&mut conn_params.password);
 
         wp.op_transaction(true)?;
         let (trans_handle, _, _) = wp.op_response()?;

@@ -83,14 +83,32 @@ pub struct WireProtocol {
     timezone: String,
 }
 
+/// Falha de protocolo (servidor fora do esperado): erro comum, nunca panic.
+fn protocol_error(message: &str) -> Error {
+    Error::FirebirdError(FirebirdError::new(message, 0))
+}
+
 impl WireProtocol {
     pub fn new(
         params: &ConnParams,
         option_params: &HashMap<String, String>,
     ) -> Result<WireProtocol, Error> {
+        // Prazos opcionais (segundos) pela URL: sem eles nada muda para quem ja usa o driver.
+        let seconds = |key: &str| -> Option<std::time::Duration> {
+            option_params
+                .get(key)
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|v| *v > 0)
+                .map(std::time::Duration::from_secs)
+        };
         Ok(WireProtocol {
             write_buf: Vec::new(),
-            channel: WireChannel::new(&params.host, params.port)?,
+            channel: WireChannel::new(
+                &params.host,
+                params.port,
+                seconds("connect_timeout"),
+                seconds("socket_timeout"),
+            )?,
             host: params.host.to_string(),
             port: params.port,
             db_handle: -1,
@@ -277,7 +295,7 @@ impl WireProtocol {
         }
         if opcode == OP_RESPONSE {
             self.parse_op_response()?; // error
-            panic!("connection error"); // not reach
+            return Err(protocol_error("op_response sem erro no lugar do aceite da conexao"));
         }
 
         self.recv_packets(3)?;
@@ -293,7 +311,9 @@ impl WireProtocol {
             self.channel.enable_compression();
         }
 
-        assert!(opcode == OP_COND_ACCEPT || opcode == OP_ACCEPT_DATA);
+        if !(opcode == OP_COND_ACCEPT || opcode == OP_ACCEPT_DATA) {
+            return Err(protocol_error("operacao inesperada no aceite da conexao"));
+        }
 
         let mut ln: usize = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
         let mut data = self.recv_packets_alignment(ln)?;
@@ -303,20 +323,23 @@ impl WireProtocol {
             String::from_utf8_lossy(&self.recv_packets_alignment(ln)?).to_string();
 
         // is_authenticated == 0
-        assert_eq!(utils::bytes_to_buint32(&self.recv_packets(4)?), 0);
+        if utils::bytes_to_buint32(&self.recv_packets(4)?) != 0 {
+            return Err(protocol_error("servidor respondeu ja autenticado"));
+        }
 
         // skip keys
         ln = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
         self.recv_packets_alignment(ln)?;
 
-        assert!(&self.accept_plugin_name == "Srp" || &self.accept_plugin_name == "Srp256");
+        if self.accept_plugin_name != "Srp" && self.accept_plugin_name != "Srp256" {
+            return Err(protocol_error("plugin de autenticacao nao suportado"));
+        }
 
         if data.len() == 0 {
             self.op_cont_auth(&utils::big_int_to_bytes(client_public))?;
-            assert_eq!(
-                utils::bytes_to_buint32(&self.recv_packets(4)?),
-                OP_CONT_AUTH
-            );
+            if utils::bytes_to_buint32(&self.recv_packets(4)?) != OP_CONT_AUTH {
+                return Err(protocol_error("op_cont_auth esperado na autenticacao"));
+            }
 
             ln = utils::bytes_to_buint32(&self.recv_packets_alignment(4)?) as usize;
             data = self.recv_packets_alignment(ln)?;
@@ -1274,7 +1297,7 @@ impl WireProtocol {
         let result = self.recv_packets(4);
 
         // Reset timeout to blocking
-        self.channel.set_read_timeout(None)?;
+        self.channel.restore_read_timeout()?;
 
         match result {
             Ok(opcode_bytes) => {
@@ -1349,7 +1372,7 @@ impl WireProtocol {
         }
         if opcode == OP_RESPONSE {
             self.parse_op_response()?; // error
-            panic!("sql response error"); // not reach
+            return Err(protocol_error("op_response sem erro no lugar da linha"));
         }
 
         let count = utils::bytes_to_buint32(&self.recv_packets(4)?);
