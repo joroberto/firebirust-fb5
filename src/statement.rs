@@ -87,9 +87,27 @@ impl ColumnInfo {
     }
 }
 
+/// Tipos de statement que abrem cursor: SELECT e SELECT ... FOR UPDATE (antes o FOR UPDATE caia
+/// no ramo sem fetch e voltava 0 linhas sem erro).
+pub(crate) fn opens_cursor(stmt_type: u32) -> bool {
+    stmt_type == ISC_INFO_SQL_STMT_SELECT || stmt_type == ISC_INFO_SQL_STMT_SELECT_FOR_UPD
+}
+
+/// EXECUTE PROCEDURE com colunas de saida (inclui DML ... RETURNING): resposta de uma linha.
+pub(crate) fn returns_singleton(stmt_type: u32, output_columns: usize) -> bool {
+    stmt_type == ISC_INFO_SQL_STMT_EXEC_PROCEDURE && output_columns > 0
+}
+
+/// Autocommit so vale na transacao padrao da conexao; dentro de transacao explicita o
+/// statement nunca confirma sozinho (quem decide e o `commit` da transacao).
+pub(crate) fn should_autocommit(autocommit: bool, explicit: Option<i32>) -> bool {
+    autocommit && explicit.is_none()
+}
+
 pub struct Statement<'conn> {
     conn: &'conn Connection,
-    pub(crate) trans_handle: i32,
+    /// Transacao explicita do statement; `None` = a padrao da conexao (aberta sob demanda).
+    explicit_trans: Option<i32>,
     pub(crate) stmt_handle: i32,
     stmt_type: u32,
     pub(crate) xsqlda: Vec<XSQLVar>,
@@ -101,7 +119,7 @@ pub struct Statement<'conn> {
 impl Statement<'_> {
     pub(super) fn new(
         conn: &Connection,
-        trans_handle: i32,
+        trans: Option<i32>,
         stmt_handle: i32,
         stmt_type: u32,
         xsqlda: Vec<XSQLVar>,
@@ -109,7 +127,7 @@ impl Statement<'_> {
     ) -> Statement<'_> {
         Statement {
             conn,
-            trans_handle,
+            explicit_trans: trans,
             stmt_handle,
             stmt_type,
             xsqlda,
@@ -172,15 +190,44 @@ impl Statement<'_> {
         Ok(rows)
     }
 
+    fn trans(&self) -> Result<i32, Error> {
+        match self.explicit_trans {
+            Some(handle) => Ok(handle),
+            None => self.conn.default_trans(),
+        }
+    }
+
+    /// Resolve as referencias de BLOB (uma leitura por celula) dentro da transacao `trans`.
+    fn resolve_blobs(&self, rows: &mut VecDeque<Vec<CellValue>>, trans: i32) -> Result<(), Error> {
+        for row in rows.iter_mut() {
+            for cell in row.iter_mut() {
+                match cell {
+                    CellValue::BlobBinary(blob_id) => {
+                        // Falha de leitura do BLOB e erro do chamador: nunca vira valor vazio.
+                        let blob = self.conn._get_blob_segments(blob_id, trans)?;
+                        *cell = CellValue::BlobBinary(blob);
+                    }
+                    CellValue::BlobText(blob_id) => {
+                        let blob = self.conn._get_blob_segments(blob_id, trans)?;
+                        *cell = CellValue::BlobText(blob);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn query<P: Params>(&mut self, params: P) -> Result<Rows, Error> {
         params.__bind_in(self)?;
         let mut rows: VecDeque<Vec<CellValue>> = VecDeque::new();
+        let trans = self.trans()?;
 
-        if self.stmt_type == ISC_INFO_SQL_STMT_SELECT {
+        if opens_cursor(self.stmt_type) {
             // Pipeline execute+fetch: sends both ops before reading responses
             let blr = self.calc_blr()?;
             let (first_batch, more_data) = self.conn._execute_and_fetch(
-                self.trans_handle,
+                trans,
                 self.stmt_handle,
                 self.params.as_slice(),
                 &blr,
@@ -193,39 +240,45 @@ impl Statement<'_> {
                 loop {
                     let (batch, more) = self.conn._fetch(self.stmt_handle, &blr, &self.xsqlda)?;
                     rows.extend(batch);
-                    if !more { break; }
-                }
-            }
-
-            // Resolve blob references
-            for row in rows.iter_mut() {
-                for cell in row.iter_mut() {
-                    match cell {
-                        CellValue::BlobBinary(blob_id) => {
-                            // Falha de leitura do BLOB e erro do chamador: nunca vira valor vazio.
-                            let blob = self.conn._get_blob_segments(&blob_id, self.trans_handle)?;
-                            *cell = CellValue::BlobBinary(blob);
-                        }
-                        CellValue::BlobText(blob_id) => {
-                            // Falha de leitura do BLOB e erro do chamador: nunca vira valor vazio.
-                            let blob = self.conn._get_blob_segments(&blob_id, self.trans_handle)?;
-                            *cell = CellValue::BlobText(blob);
-                        }
-                        _ => {}
+                    if !more {
+                        break;
                     }
                 }
             }
 
+            self.resolve_blobs(&mut rows, trans)?;
             self.conn._free_statement(self.stmt_handle, DSQL_CLOSE);
-            self.last_rowcount = 0;
+            self.last_rowcount = rows.len();
+            // Autocommit na transacao padrao: fim da leitura encerra a transacao.
+            if should_autocommit(self.autocommit, self.explicit_trans) {
+                self.conn.commit()?;
+            }
+        } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
+            // EXECUTE PROCEDURE com saida e DML ... RETURNING: uma linha so, por op_execute2.
+            let blr = self.calc_blr()?;
+            let row = self.conn._execute_singleton(
+                trans,
+                self.stmt_handle,
+                self.params.as_slice(),
+                &blr,
+                &self.xsqlda,
+            )?;
+            if !row.is_empty() {
+                rows.push_back(row);
+            }
+            self.resolve_blobs(&mut rows, trans)?;
+            self.last_rowcount = rows.len();
+            if should_autocommit(self.autocommit, self.explicit_trans) {
+                self.conn.commit()?;
+            }
         } else {
             self.last_rowcount = self.conn._execute_statement(
-                self.trans_handle,
+                trans,
                 self.stmt_handle,
                 self.stmt_type,
                 self.params.as_slice(),
             )?;
-            if self.autocommit {
+            if should_autocommit(self.autocommit, self.explicit_trans) {
                 self.conn.commit()?;
             }
         }
@@ -398,5 +451,36 @@ impl Statement<'_> {
 impl Drop for Statement<'_> {
     fn drop(&mut self) {
         self.conn._free_statement(self.stmt_handle, DSQL_DROP);
+    }
+}
+
+#[cfg(test)]
+mod tests_cursor {
+    use super::*;
+
+    #[test]
+    fn select_for_update_opens_a_cursor_and_returning_is_a_singleton() {
+        assert!(opens_cursor(ISC_INFO_SQL_STMT_SELECT));
+        assert!(opens_cursor(ISC_INFO_SQL_STMT_SELECT_FOR_UPD));
+        for t in [
+            ISC_INFO_SQL_STMT_INSERT,
+            ISC_INFO_SQL_STMT_UPDATE,
+            ISC_INFO_SQL_STMT_DELETE,
+            ISC_INFO_SQL_STMT_DDL,
+            ISC_INFO_SQL_STMT_EXEC_PROCEDURE,
+        ] {
+            assert!(!opens_cursor(t), "{t}");
+        }
+        assert!(returns_singleton(ISC_INFO_SQL_STMT_EXEC_PROCEDURE, 2));
+        assert!(!returns_singleton(ISC_INFO_SQL_STMT_EXEC_PROCEDURE, 0));
+        assert!(!returns_singleton(ISC_INFO_SQL_STMT_UPDATE, 2));
+    }
+
+    #[test]
+    fn autocommit_never_applies_inside_an_explicit_transaction() {
+        assert!(should_autocommit(true, None));
+        assert!(!should_autocommit(true, Some(7)));
+        assert!(!should_autocommit(false, None));
+        assert!(!should_autocommit(false, Some(7)));
     }
 }

@@ -37,7 +37,10 @@ use super::*;
 
 pub struct Connection {
     wp: RefCell<WireProtocol>,
-    trans_handle: i32, // transaction for operating from connection methods
+    /// Transacao padrao dos metodos da conexao: so existe sob demanda (-1 = nenhuma). READ
+    /// COMMITTED + REC_VERSION, encerrada (sem retaining) no commit/rollback e no fim de cada
+    /// statement com autocommit, para uma conexao ociosa nao prender o OAT do servidor.
+    trans_handle: std::cell::Cell<i32>,
     conn_params: ConnParams,
     conn_options: HashMap<String, String>,
 }
@@ -73,12 +76,9 @@ impl Connection {
         // A senha so serve ate aqui; a Connection nao a usa de novo.
         utils::wipe_string(&mut conn_params.password);
 
-        wp.op_transaction(true)?;
-        let (trans_handle, _, _) = wp.op_response()?;
-
         Ok(Connection {
             wp: RefCell::new(wp),
-            trans_handle,
+            trans_handle: std::cell::Cell::new(-1),
             conn_params,
             conn_options,
         })
@@ -115,39 +115,76 @@ impl Connection {
         let (db_handle, _, _) = wp.op_response()?;
         wp.db_handle = db_handle;
 
-        wp.op_transaction(true)?;
-        let (trans_handle, _, _) = wp.op_response()?;
-
         Ok(Connection {
             wp: RefCell::new(wp),
-            trans_handle,
+            trans_handle: std::cell::Cell::new(-1),
             conn_params,
             conn_options,
         })
     }
 
-    pub(crate) fn _execute_batch(&mut self, query: &str, trans_handle: i32) -> Result<(), Error> {
+    /// Transacao padrao, aberta agora se ainda nao ha (READ COMMITTED + REC_VERSION).
+    pub(crate) fn default_trans(&self) -> Result<i32, Error> {
+        let current = self.trans_handle.get();
+        if current >= 0 {
+            return Ok(current);
+        }
         let mut wp = self.wp.borrow_mut();
-        wp.op_exec_immediate(trans_handle, query)?;
-        wp.op_response()?;
+        wp.op_transaction_with_options(&super::transaction::TransactionOptions::default())?;
+        let (handle, _, _) = wp.op_response()?;
+        self.trans_handle.set(handle);
+        Ok(handle)
+    }
 
-        // commit automatically
-        wp.op_commit_retaining(trans_handle)?;
+    /// Encerra a transacao padrao (commit ou rollback final, sem retaining). Sem transacao: nada.
+    fn end_default(&self, commit: bool) -> Result<(), Error> {
+        let handle = self.trans_handle.get();
+        if handle < 0 {
+            return Ok(());
+        }
+        let mut wp = self.wp.borrow_mut();
+        if commit {
+            wp.op_commit(handle)?;
+        } else {
+            wp.op_rollback(handle)?;
+        }
         wp.op_response_end()?;
+        self.trans_handle.set(-1);
+        Ok(())
+    }
 
+    /// `trans`: `Some(handle)` = transacao explicita (nunca confirmada aqui); `None` = a padrao
+    /// da conexao, confirmada e encerrada ao fim (autocommit).
+    pub(crate) fn _execute_batch(&mut self, query: &str, trans: Option<i32>) -> Result<(), Error> {
+        let handle = match trans {
+            Some(h) => h,
+            None => self.default_trans()?,
+        };
+        {
+            let mut wp = self.wp.borrow_mut();
+            wp.op_exec_immediate(handle, query)?;
+            wp.op_response()?;
+        }
+        if trans.is_none() {
+            self.end_default(true)?;
+        }
         Ok(())
     }
 
     pub fn execute_batch(&mut self, query: &str) -> Result<(), Error> {
-        self._execute_batch(query, self.trans_handle)
+        self._execute_batch(query, None)
     }
 
     pub(crate) fn _execute<P: Params>(
         &mut self,
         query: &str,
         params: P,
-        trans_handle: i32,
+        trans: Option<i32>,
     ) -> Result<(), Error> {
+        let trans_handle = match trans {
+            Some(h) => h,
+            None => self.default_trans()?,
+        };
         let mut stmt = {
             let mut wp = self.wp.borrow_mut();
             wp.op_allocate_statement()?;
@@ -166,10 +203,12 @@ impl Connection {
                 let (h, _, _) = wp.op_response()?;
                 stmt_handle = h;
             }
-            let (_, buf, _) = wp.op_response()?;
+            // O buffer do describe e o 3o item (o 2o e o oid), como em `_prepare`.
+            let (_, _, buf) = wp.op_response()?;
             let (stmt_type, xsqlda) = wp.parse_xsqlda(&buf, stmt_handle)?;
 
-            Statement::new(self, trans_handle, stmt_handle, stmt_type, xsqlda, true)
+            // Dentro de transacao explicita nunca confirma sozinho; na padrao, autocommit.
+            Statement::new(self, trans, stmt_handle, stmt_type, xsqlda, trans.is_none())
         };
 
         stmt.execute(params)?;
@@ -178,14 +217,7 @@ impl Connection {
     }
 
     pub fn execute<P: Params>(&mut self, query: &str, params: P) -> Result<(), Error> {
-        self._execute(query, params, self.trans_handle)
-    }
-
-    pub(crate) fn _commit(&self, trans_handle: i32) -> Result<(), Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.op_commit_retaining(trans_handle)?;
-        wp.op_response_end()?;
-        Ok(())
+        self._execute(query, params, None)
     }
 
     /// Commit and finalize the transaction (for Transaction struct)
@@ -196,8 +228,9 @@ impl Connection {
         Ok(())
     }
 
+    /// Confirma e encerra a transacao padrao (se ha uma aberta).
     pub fn commit(&self) -> Result<(), Error> {
-        self._commit(self.trans_handle)
+        self.end_default(true)
     }
 
     pub(crate) fn _begin_trans(&mut self) -> Result<i32, Error> {
@@ -214,13 +247,6 @@ impl Connection {
         Ok(trans_handle)
     }
 
-    pub(crate) fn _rollback(&mut self, trans_handle: i32) -> Result<(), Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.op_rollback_retaining(trans_handle)?;
-        wp.op_response_end()?;
-        Ok(())
-    }
-
     /// Rollback and finalize the transaction (for Transaction struct)
     pub(crate) fn _rollback_final(&mut self, trans_handle: i32) -> Result<(), Error> {
         let mut wp = self.wp.borrow_mut();
@@ -229,11 +255,16 @@ impl Connection {
         Ok(())
     }
 
+    /// Desfaz e encerra a transacao padrao (se ha uma aberta).
     pub fn rollback(&mut self) -> Result<(), Error> {
-        self._rollback(self.trans_handle)
+        self.end_default(false)
     }
 
-    pub fn _prepare(&mut self, query: &str, trans_handle: i32, autocommit: bool) -> Result<Statement<'_>, Error> {
+    pub fn _prepare(&mut self, query: &str, trans: Option<i32>, autocommit: bool) -> Result<Statement<'_>, Error> {
+        let trans_handle = match trans {
+            Some(h) => h,
+            None => self.default_trans()?,
+        };
         let mut wp = self.wp.borrow_mut();
         wp.op_allocate_statement()?;
 
@@ -256,7 +287,7 @@ impl Connection {
 
         Ok(Statement::new(
             self,
-            trans_handle,
+            trans,
             stmt_handle,
             stmt_type,
             xsqlda,
@@ -265,12 +296,12 @@ impl Connection {
     }
 
     pub fn prepare(&mut self, query: &str) -> Result<Statement<'_>, Error> {
-        self._prepare(query, self.trans_handle, true)
+        self._prepare(query, None, true)
     }
 
     /// Prepare a statement without autocommit (for use in transactions)
     pub fn prepare_no_autocommit(&mut self, query: &str) -> Result<Statement<'_>, Error> {
-        self._prepare(query, self.trans_handle, false)
+        self._prepare(query, None, false)
     }
 
     pub fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
@@ -288,16 +319,24 @@ impl Connection {
         &self,
         trans_handle: i32,
         stmt_handle: i32,
-        _stmt_type: u32,
+        stmt_type: u32,
         params: &[(Vec<u8>, Vec<u8>, bool)],
     ) -> Result<usize, Error> {
         let mut wp = self.wp.borrow_mut();
-        wp.op_execute(stmt_handle, trans_handle, params)?;
-        wp.op_response()?;
-        // Skip rowcount for all statement types — saves 1 network round-trip per statement.
-        // For INSERT/UPDATE/DELETE this eliminates op_info_sql + op_response per row,
-        // which saves ~28s on 307K INSERTs during data pump.
-        Ok(0)
+        // Contagem real de INSERT/UPDATE/DELETE no mesmo envio do execute (sem ida e volta a mais).
+        wp.execute_dml(stmt_handle, trans_handle, params, stmt_type)
+    }
+
+    pub(crate) fn _execute_singleton(
+        &self,
+        trans_handle: i32,
+        stmt_handle: i32,
+        params: &[(Vec<u8>, Vec<u8>, bool)],
+        blr: &[u8],
+        xsqlda: &[XSQLVar],
+    ) -> Result<Vec<CellValue>, Error> {
+        let mut wp = self.wp.borrow_mut();
+        wp.execute_singleton(stmt_handle, trans_handle, params, blr, xsqlda)
     }
 
     /// Pipeline execute+fetch: sends both ops before reading any response.
@@ -398,5 +437,112 @@ impl Connection {
     /// Similar to `isql -x` command
     pub fn extract_ddl(&mut self) -> Result<String, Error> {
         crate::ddl_extractor::extract_ddl(self)
+    }
+}
+
+#[cfg(test)]
+mod tests_tx {
+    use super::*;
+    use crate::wireprotocol::fluxo_de_fio::{gds_error, response, response_buf, wire};
+    use std::time::{Duration, Instant};
+
+    fn connection(bytes: Vec<u8>) -> Connection {
+        let (params, options) = ConnParams::from_url("firebird://u:p@127.0.0.1:1/db").unwrap();
+        Connection {
+            wp: RefCell::new(wire(bytes, 3)),
+            trans_handle: std::cell::Cell::new(-1),
+            conn_params: params,
+            conn_options: options,
+        }
+    }
+
+    fn records(insert: u32) -> Vec<u8> {
+        let mut body = vec![14u8, 4, 0];
+        body.extend(insert.to_le_bytes());
+        body.push(ISC_INFO_END);
+        let mut buf = vec![ISC_INFO_SQL_RECORDS];
+        buf.extend((body.len() as u16).to_le_bytes());
+        buf.extend(body);
+        buf.push(ISC_INFO_END);
+        buf
+    }
+
+    #[test]
+    fn no_transaction_exists_until_something_needs_it_and_commit_without_one_is_a_noop() {
+        let conn = connection(Vec::new());
+        assert_eq!(conn.trans_handle.get(), -1);
+        let started = Instant::now();
+        conn.commit().unwrap(); // nada a confirmar: nenhuma ida ao servidor (servidor mudo)
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(conn.trans_handle.get(), -1);
+    }
+
+    #[test]
+    fn default_transaction_is_opened_on_demand_and_ended_without_retaining() {
+        // begin -> handle 11; exec_immediate ok; commit (final) ok; sentinela
+        let mut bytes = response(11, &[]);
+        bytes.extend(response(0, &[]));
+        bytes.extend(response(0, &[]));
+        bytes.extend(response(9, &[]));
+        let mut conn = connection(bytes);
+        conn.execute_batch("CREATE TABLE T (A INTEGER)").unwrap();
+        assert_eq!(conn.trans_handle.get(), -1, "autocommit encerra a transacao padrao");
+        assert_eq!(conn.wp.borrow_mut().op_response().unwrap().0, 9, "fio desalinhado");
+    }
+
+    #[test]
+    fn explicit_transaction_batch_never_commits_by_itself() {
+        // so a resposta do exec_immediate; nenhum commit/commit_retaining sai
+        let mut bytes = response(0, &[]);
+        bytes.extend(response(9, &[]));
+        let mut conn = connection(bytes);
+        conn._execute_batch("CREATE TABLE T (A INTEGER)", Some(77)).unwrap();
+        assert_eq!(conn.trans_handle.get(), -1);
+        assert_eq!(conn.wp.borrow_mut().op_response().unwrap().0, 9);
+    }
+
+    #[test]
+    fn execute_reads_the_describe_from_the_buffer_and_counts_rows() {
+        // begin(11); allocate -> stmt 5; prepare -> buffer com tipo INSERT (o oid e outra coisa);
+        // execute + contagem (insert=1); commit; sentinela.
+        let mut describe = vec![ISC_INFO_SQL_STMT_TYPE, 4, 0];
+        describe.extend(ISC_INFO_SQL_STMT_INSERT.to_le_bytes());
+        describe.push(ISC_INFO_END);
+        let mut bytes = response(11, &[]);
+        bytes.extend(response(5, &[]));
+        bytes.extend(response_buf(0, &describe, &[]));
+        bytes.extend(response(0, &[]));
+        bytes.extend(response_buf(0, &records(1), &[]));
+        bytes.extend(response(0, &[])); // commit
+        bytes.extend(response(0, &[])); // free_statement do Drop (sem lazy send)
+        bytes.extend(response(9, &[]));
+        let mut conn = connection(bytes);
+        conn.execute("INSERT INTO T VALUES (1)", ()).unwrap();
+        assert_eq!(conn.trans_handle.get(), -1);
+        assert_eq!(conn.wp.borrow_mut().op_response().unwrap().0, 9, "describe lido do oid?");
+    }
+
+    #[test]
+    fn prepared_statement_reports_the_real_rowcount_and_a_failed_commit_keeps_the_transaction() {
+        let mut describe = vec![ISC_INFO_SQL_STMT_TYPE, 4, 0];
+        describe.extend(ISC_INFO_SQL_STMT_UPDATE.to_le_bytes());
+        describe.push(ISC_INFO_END);
+        // begin(11), allocate(5), prepare, execute, contagem=0 -> UPDATE que nao casou; commit ok
+        let mut bytes = response(11, &[]);
+        bytes.extend(response(5, &[]));
+        bytes.extend(response_buf(0, &describe, &[]));
+        bytes.extend(response(0, &[]));
+        let mut upd = vec![ISC_INFO_SQL_RECORDS, 9, 0, 15, 4, 0, 1, 0, 0, 0, ISC_INFO_END, ISC_INFO_END];
+        bytes.extend(response_buf(0, &upd, &[]));
+        bytes.extend(response(0, &gds_error())); // commit com erro
+        upd.clear();
+        let mut conn = connection(bytes);
+        {
+            let mut stmt = conn.prepare("UPDATE T SET A=1").unwrap();
+            // O commit do autocommit falha: o erro aparece e a contagem do UPDATE ja foi lida.
+            assert!(stmt.query(()).is_err());
+            assert_eq!(stmt.rowcount(), 1);
+        }
+        assert!(conn.trans_handle.get() >= 0, "commit que falhou nao esquece a transacao");
     }
 }

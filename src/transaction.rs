@@ -153,11 +153,11 @@ impl Transaction<'_> {
     }
 
     pub fn execute_batch(&mut self, query: &str) -> Result<(), Error> {
-        self.conn._execute_batch(query, self.trans_handle)
+        self.conn._execute_batch(query, Some(self.trans_handle))
     }
 
     pub fn execute<P: Params>(&mut self, query: &str, params: P) -> Result<(), Error> {
-        self.conn._execute(query, params, self.trans_handle)
+        self.conn._execute(query, params, Some(self.trans_handle))
     }
 
     pub fn commit(&mut self) -> Result<(), Error> {
@@ -177,7 +177,7 @@ impl Transaction<'_> {
     }
 
     pub fn prepare(&mut self, query: &str) -> Result<Statement<'_>, Error> {
-        self.conn._prepare(query, self.trans_handle, false) // autocommit=false in transaction
+        self.conn._prepare(query, Some(self.trans_handle), false) // autocommit=false in transaction
     }
 }
 

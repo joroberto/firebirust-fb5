@@ -243,6 +243,49 @@ fn validate_columns(xsqlda: &[XSQLVar]) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct RecordCounts {
+    select: u32,
+    insert: u32,
+    update: u32,
+    delete: u32,
+}
+
+impl RecordCounts {
+    fn dml(&self) -> u32 {
+        self.insert.saturating_add(self.update).saturating_add(self.delete)
+    }
+}
+
+/// Resposta de `isc_info_sql_records`: `[23, u16, (item, u16, u32)..., 1]`. Os itens vem em
+/// qualquer ordem (o Firebird manda update, delete, select, insert), identificados pelo id;
+/// buffer curto, id/valor invalido ou sem nenhum item conhecido e `None`.
+fn parse_records(buf: &[u8]) -> Option<RecordCounts> {
+    let mut r = InfoReader::new(buf);
+    if r.u8()? != ISC_INFO_SQL_RECORDS {
+        return None;
+    }
+    let body = r.item()?;
+    let mut items = InfoReader::new(body);
+    let mut counts = RecordCounts::default();
+    let mut known = false;
+    while let Some(id) = items.u8() {
+        if id == ISC_INFO_END {
+            break;
+        }
+        let value = info_uint(items.item()?)?;
+        match id as u32 {
+            ISC_INFO_REQ_SELECT_COUNT => counts.select = value,
+            ISC_INFO_REQ_INSERT_COUNT => counts.insert = value,
+            ISC_INFO_REQ_UPDATE_COUNT => counts.update = value,
+            ISC_INFO_REQ_DELETE_COUNT => counts.delete = value,
+            _ => continue,
+        }
+        known = true;
+    }
+    known.then_some(counts)
+}
+
 /// Tetos de comprimento lidos do fio (recusados antes de ler).
 const MAX_TEXT: usize = 65536;
 const MAX_RESPONSE_BUF: usize = 16 * 1024 * 1024;
@@ -668,21 +711,68 @@ impl WireProtocol {
         protocol_error(message)
     }
 
+    /// Contagem de registros do statement (`isc_info_sql_records`), pelo buffer (3o item do
+    /// op_response; o 2o e o oid). SELECT: linhas lidas; DML: inseridas + alteradas + apagadas.
     pub fn rowcount(&mut self, stmt_handle: i32, stmt_type: u32) -> Result<usize, Error> {
         self.op_info_sql(stmt_handle, &[ISC_INFO_SQL_RECORDS])?;
-        let (_, buf, _) = self.op_response()?;
-        let rowcount = if buf.len() >= 32 {
-            if stmt_type == ISC_INFO_SQL_STMT_SELECT {
-                utils::bytes_to_int32(&buf[20..24]) as usize
-            } else {
-                (utils::bytes_to_int32(&buf[27..31])
-                    + utils::bytes_to_int32(&buf[6..10])
-                    + utils::bytes_to_int32(&buf[13..17])) as usize
-            }
-        } else {
-            0
-        };
-        Ok(rowcount)
+        let (_, _, buf) = self.op_response()?;
+        Ok(match parse_records(&buf) {
+            Some(c) if stmt_type == ISC_INFO_SQL_STMT_SELECT => c.select as usize,
+            Some(c) => c.dml() as usize,
+            None => 0,
+        })
+    }
+
+    /// INSERT/UPDATE/DELETE: execute e pedido da contagem de registros no MESMO envio (nenhuma
+    /// ida e volta a mais). As duas respostas sao sempre consumidas (o fio fica alinhado mesmo
+    /// se o execute falhar) e o erro do execute prevalece; contagem que nao deu para obter e 0
+    /// (quem precisa de certeza confere a linha), a nao ser que o canal tenha falhado.
+    pub fn execute_dml(
+        &mut self,
+        stmt_handle: i32,
+        trans_handle: i32,
+        params: &[(Vec<u8>, Vec<u8>, bool)],
+        stmt_type: u32,
+    ) -> Result<usize, Error> {
+        let counts = matches!(
+            stmt_type,
+            ISC_INFO_SQL_STMT_INSERT | ISC_INFO_SQL_STMT_UPDATE | ISC_INFO_SQL_STMT_DELETE
+        );
+        self.op_execute(stmt_handle, trans_handle, params)?;
+        if !counts {
+            self.op_response()?;
+            return Ok(0);
+        }
+        self.op_info_sql(stmt_handle, &[ISC_INFO_SQL_RECORDS])?;
+        let execute = self.op_response();
+        if let Err(e) = &execute
+            && (self.channel.is_failed() || !matches!(e, Error::FirebirdError(_)))
+        {
+            return Err(execute.unwrap_err());
+        }
+        let info = self.op_response();
+        execute?;
+        match info {
+            Ok((_, _, buf)) => Ok(parse_records(&buf).map_or(0, |c| c.dml() as usize)),
+            Err(e) if self.channel.is_failed() => Err(e),
+            Err(_) => Ok(0),
+        }
+    }
+
+    /// Statement com saida de uma linha so (EXECUTE PROCEDURE com RETURNING, INSERT/UPDATE/DELETE
+    /// ... RETURNING): op_execute2 + op_sql_response. Vazio = nenhuma linha devolvida.
+    pub fn execute_singleton(
+        &mut self,
+        stmt_handle: i32,
+        trans_handle: i32,
+        params: &[(Vec<u8>, Vec<u8>, bool)],
+        blr: &[u8],
+        xsqlda: &[XSQLVar],
+    ) -> Result<Vec<CellValue>, Error> {
+        self.op_execute2(stmt_handle, trans_handle, params, blr)?;
+        let row = self.op_sql_response(xsqlda)?;
+        self.op_response()?;
+        Ok(row)
     }
 
     pub fn get_blob_segments(
@@ -1016,7 +1106,7 @@ impl WireProtocol {
     /// Start a transaction with custom options (isolation level, lock wait, etc.)
     pub fn op_transaction_with_options(&mut self, options: &crate::transaction::TransactionOptions) -> Result<(), Error> {
         debug_print!("op_transaction_with_options()");
-        let tpb = self.build_tpb(options);
+        let tpb = Self::tpb(options);
 
         self.pack_u32(OP_TRANSACTION);
         self.pack_u32(self.db_handle as u32);
@@ -1027,13 +1117,19 @@ impl WireProtocol {
     }
 
     /// Build Transaction Parameter Block (TPB) from options
-    fn build_tpb(&self, options: &crate::transaction::TransactionOptions) -> Vec<u8> {
+    pub(crate) fn tpb(options: &crate::transaction::TransactionOptions) -> Vec<u8> {
         use crate::transaction::{IsolationLevel, LockWait};
 
         let mut tpb = vec![ISC_TPB_VERSION3];
 
-        // Access mode
-        if options.read_only {
+        // Modo de acesso: os niveis *ReadOnly SEMPRE impoem leitura (antes dependiam de a
+        // flag `read_only` estar ligada tambem e saiam como WRITE).
+        let read_only = options.read_only
+            || matches!(
+                options.isolation_level,
+                IsolationLevel::ReadCommittedReadOnly | IsolationLevel::SnapshotReadOnly
+            );
+        if read_only {
             tpb.push(ISC_TPB_READ);
         } else {
             tpb.push(ISC_TPB_WRITE);
@@ -1077,6 +1173,9 @@ impl WireProtocol {
                 tpb.push(ISC_TPB_CONSISTENCY);
             }
             IsolationLevel::ReadConsistency => {
+                // read consistency e um modo do read committed (isc_tpb_read_committed +
+                // isc_tpb_read_consistency), nao um nivel isolado.
+                tpb.push(ISC_TPB_READ_COMMITTED);
                 tpb.push(ISC_TPB_READ_CONSISTENCY);
             }
         }
@@ -1701,14 +1800,13 @@ impl WireProtocol {
                 n += 1;
             }
 
-            let mut null_indicator: u128 = 0;
-            let b = &self.recv_packets_alignment(n)?;
-            for c in b.iter().rev() {
-                null_indicator <<= 8;
-                null_indicator += *c as u128
-            }
+            // Bitmap em bytes (sem teto de 128 colunas do antigo u128).
+            let null_bytes = self.recv_packets_alignment(n)?;
             for (i, x) in xsqlda.iter().enumerate() {
-                if null_indicator & (1 << i) != 0 {
+                let is_null = null_bytes
+                    .get(i / 8)
+                    .is_some_and(|byte| byte & (1u8 << (i % 8)) != 0);
+                if is_null {
                     row.push(CellValue::Null)
                 } else {
                     let ln = if x.io_length() < 0 {
@@ -1855,24 +1953,24 @@ impl Drop for WireProtocol {
 
 /// Testes do fluxo de fio contra um servidor falso em loopback: sem Firebird, bytes exatos.
 #[cfg(test)]
-mod fluxo_de_fio {
+pub(crate) mod fluxo_de_fio {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    fn u32b(n: u32) -> Vec<u8> {
+    pub(crate) fn u32b(n: u32) -> Vec<u8> {
         n.to_be_bytes().to_vec()
     }
-    fn xdr(b: &[u8]) -> Vec<u8> {
+    pub(crate) fn xdr(b: &[u8]) -> Vec<u8> {
         let mut v = u32b(b.len() as u32);
         v.extend_from_slice(b);
         v.extend(std::iter::repeat_n(0u8, (4 - b.len() % 4) % 4));
         v
     }
     /// op_response: opcode, handle, oid(8), buffer vazio e o status vector dado.
-    fn response(handle: u32, status: &[u8]) -> Vec<u8> {
+    pub(crate) fn response(handle: u32, status: &[u8]) -> Vec<u8> {
         let mut v = u32b(OP_RESPONSE);
         v.extend(u32b(handle));
         v.extend([0u8; 8]);
@@ -1881,14 +1979,14 @@ mod fluxo_de_fio {
         v.extend(u32b(ISC_ARG_END));
         v
     }
-    fn gds_error() -> Vec<u8> {
+    pub(crate) fn gds_error() -> Vec<u8> {
         let mut v = u32b(ISC_ARG_GDS);
         v.extend(u32b(335544321));
         v
     }
 
     /// WireProtocol ligado a um servidor que escreve `bytes` e depois fica calado.
-    fn wire(bytes: Vec<u8>, socket_timeout: u64) -> WireProtocol {
+    pub(crate) fn wire(bytes: Vec<u8>, socket_timeout: u64) -> WireProtocol {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
@@ -2101,7 +2199,7 @@ mod fluxo_de_fio {
 
     // ===================== grupo A: canal morto, limites, describe, BLOB, fetch orfao =====================
 
-    fn response_buf(handle: u32, buf: &[u8], status: &[u8]) -> Vec<u8> {
+    pub(crate) fn response_buf(handle: u32, buf: &[u8], status: &[u8]) -> Vec<u8> {
         let mut v = u32b(OP_RESPONSE);
         v.extend(u32b(handle));
         v.extend([0u8; 8]);
@@ -2364,6 +2462,183 @@ mod fluxo_de_fio {
         let mut wp = wire(bytes, 3);
         assert_eq!(wp.get_blob_segments(&vec![0u8; 8], 1).unwrap(), b"abcdef");
         assert_eq!(wp.op_response().unwrap().0, 9);
+    }
+
+
+    // ===================== grupo C: contagem de linhas, TPB, cursor, singleton =====================
+
+    fn records_buf(update: u32, delete: u32, select: u32, insert: u32) -> Vec<u8> {
+        // ordem real do Firebird: update, delete, select, insert
+        let mut body = Vec::new();
+        for (id, v) in [(15u8, update), (16, delete), (13, select), (14, insert)] {
+            body.push(id);
+            body.extend(4u16.to_le_bytes());
+            body.extend(v.to_le_bytes());
+        }
+        body.push(ISC_INFO_END);
+        let mut buf = vec![ISC_INFO_SQL_RECORDS];
+        buf.extend((body.len() as u16).to_le_bytes());
+        buf.extend(body);
+        buf.push(ISC_INFO_END);
+        buf
+    }
+
+    #[test]
+    fn records_are_read_by_item_id_with_validation() {
+        let c = parse_records(&records_buf(1, 2, 30, 4)).unwrap();
+        assert_eq!((c.update, c.delete, c.select, c.insert), (1, 2, 30, 4));
+        assert_eq!(c.dml(), 7);
+        // ordem diferente da do Firebird: pelo id, nao pela posicao
+        let mut other = vec![ISC_INFO_SQL_RECORDS, 9, 0, 14, 4, 0, 5, 0, 0, 0];
+        other.extend([ISC_INFO_END, ISC_INFO_END]);
+        assert_eq!(parse_records(&other).unwrap().insert, 5);
+        // malformados nunca dao panic e nunca inventam contagem
+        let good = records_buf(1, 0, 0, 0);
+        for cut in 0..good.len() {
+            let _ = parse_records(&good[..cut]);
+        }
+        assert!(parse_records(&[]).is_none());
+        assert!(parse_records(&[ISC_INFO_SQL_RECORDS, 2, 0, 99, 0]).is_none());
+        assert!(parse_records(&[ISC_INFO_SQL_RECORDS, 5, 0, 15, 9, 0, 1, 2]).is_none());
+        assert!(parse_records(&[ISC_INFO_SQL_STMT_TYPE, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn dml_returns_the_real_count_with_both_responses_consumed() {
+        let mut bytes = response(0, &[]); // execute
+        bytes.extend(response_buf(0, &records_buf(1, 0, 0, 0), &[])); // info
+        bytes.extend(response(9, &[])); // proxima resposta
+        let mut wp = wire(bytes, 3);
+        let n = wp
+            .execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_UPDATE)
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(wp.op_response().unwrap().0, 9);
+        // INSERT de varias linhas
+        let mut bytes = response(0, &[]);
+        bytes.extend(response_buf(0, &records_buf(0, 0, 0, 3), &[]));
+        let mut wp = wire(bytes, 3);
+        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_INSERT).unwrap(), 3);
+        // zero linhas (UPDATE que nao casou)
+        let mut bytes = response(0, &[]);
+        bytes.extend(response_buf(0, &records_buf(0, 0, 0, 0), &[]));
+        let mut wp = wire(bytes, 3);
+        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_UPDATE).unwrap(), 0);
+    }
+
+    #[test]
+    fn dml_failure_keeps_the_wire_aligned_and_the_execute_error_wins() {
+        // execute com erro SQL; o pedido de contagem tambem responde (erro); depois a seguinte.
+        let mut bytes = response(0, &gds_error());
+        bytes.extend(response(0, &gds_error()));
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        assert!(matches!(
+            wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_DELETE),
+            Err(Error::FirebirdError(_))
+        ));
+        assert_eq!(wp.op_response().unwrap().0, 9);
+        // so o pedido de contagem falha: o DML valeu, a contagem fica 0 (nao e erro)
+        let mut bytes = response(0, &[]);
+        bytes.extend(response(0, &gds_error()));
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_UPDATE).unwrap(), 0);
+        assert_eq!(wp.op_response().unwrap().0, 9);
+        // statement que nao tem contagem (DDL): uma resposta so
+        let mut bytes = response(0, &[]);
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_DDL).unwrap(), 0);
+        assert_eq!(wp.op_response().unwrap().0, 9);
+    }
+
+    #[test]
+    fn legacy_rowcount_reads_the_buffer_not_the_oid() {
+        let mut bytes = response_buf(0, &records_buf(0, 0, 42, 0), &[]);
+        bytes.extend(response_buf(0, &records_buf(2, 3, 0, 4), &[]));
+        let mut wp = wire(bytes, 3);
+        assert_eq!(wp.rowcount(1, ISC_INFO_SQL_STMT_SELECT).unwrap(), 42);
+        assert_eq!(wp.rowcount(1, ISC_INFO_SQL_STMT_UPDATE).unwrap(), 9);
+    }
+
+    #[test]
+    fn tpb_read_only_levels_force_read_and_read_consistency_is_a_read_committed_mode() {
+        use crate::transaction::{IsolationLevel, LockWait, TransactionOptions};
+        // *ReadOnly sem a flag `read_only`: continua sendo leitura
+        for level in [
+            IsolationLevel::ReadCommittedReadOnly,
+            IsolationLevel::SnapshotReadOnly,
+        ] {
+            let tpb = WireProtocol::tpb(&TransactionOptions::new().isolation_level(level));
+            assert!(tpb.contains(&ISC_TPB_READ), "{level:?}");
+            assert!(!tpb.contains(&ISC_TPB_WRITE), "{level:?}");
+        }
+        // sem nivel read-only e sem a flag: escrita
+        let tpb = WireProtocol::tpb(&TransactionOptions::new());
+        assert_eq!(
+            tpb,
+            vec![ISC_TPB_VERSION3, ISC_TPB_WRITE, ISC_TPB_WAIT, ISC_TPB_READ_COMMITTED, ISC_TPB_REC_VERSION]
+        );
+        // a flag sozinha tambem impoe leitura
+        let tpb = WireProtocol::tpb(&TransactionOptions::new().read_only(true).lock_wait(LockWait::NoWait));
+        assert_eq!(&tpb[..3], &[ISC_TPB_VERSION3, ISC_TPB_READ, ISC_TPB_NOWAIT]);
+        // read consistency = read_committed + read_consistency
+        let tpb = WireProtocol::tpb(&TransactionOptions::new().isolation_level(IsolationLevel::ReadConsistency));
+        let at = tpb.iter().position(|b| *b == ISC_TPB_READ_COMMITTED).unwrap();
+        assert_eq!(tpb[at + 1], ISC_TPB_READ_CONSISTENCY);
+    }
+
+    #[test]
+    fn op_sql_response_handles_more_than_128_columns() {
+        let mut columns = Vec::new();
+        for _ in 0..200 {
+            let mut x = XSQLVar::new();
+            x.sqltype = SQL_TYPE_SHORT;
+            x.sqllen = 2;
+            columns.push(x);
+        }
+        let mut bytes = u32b(OP_SQL_RESPONSE);
+        bytes.extend(u32b(1));
+        let mut bitmap = vec![0u8; 28]; // 25 bytes alinhados a 4
+        bitmap[150 / 8] |= 1 << (150 % 8);
+        bytes.extend(&bitmap);
+        for i in 0..200u32 {
+            if i != 150 {
+                bytes.extend(u32b(i));
+            }
+        }
+        let mut wp = wire(bytes, 3);
+        let row = wp.op_sql_response(&columns).unwrap();
+        assert_eq!(row.len(), 200);
+        assert!(matches!(row[150], CellValue::Null));
+        assert!(matches!(row[149], CellValue::Short(149)));
+        assert!(matches!(row[199], CellValue::Short(199)));
+    }
+
+    #[test]
+    fn singleton_returns_one_row_or_none_and_leaves_the_wire_aligned() {
+        let mut column = XSQLVar::new();
+        column.sqltype = SQL_TYPE_SHORT;
+        column.sqllen = 2;
+        let mut bytes = u32b(OP_SQL_RESPONSE);
+        bytes.extend(u32b(1));
+        bytes.extend([0u8; 4]);
+        bytes.extend(u32b(7));
+        bytes.extend(response(0, &[]));
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        let row = wp.execute_singleton(1, 1, &[], &[], &[column]).unwrap();
+        assert!(matches!(row[0], CellValue::Short(7)));
+        assert_eq!(wp.op_response().unwrap().0, 9);
+        // sem linha (count = 0)
+        let mut column = XSQLVar::new();
+        column.sqltype = SQL_TYPE_SHORT;
+        let mut bytes = u32b(OP_SQL_RESPONSE);
+        bytes.extend(u32b(0));
+        bytes.extend(response(0, &[]));
+        let mut wp = wire(bytes, 3);
+        assert!(wp.execute_singleton(1, 1, &[], &[], &[column]).unwrap().is_empty());
     }
 
 }
