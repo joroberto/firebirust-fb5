@@ -139,9 +139,31 @@ impl From<bool> for Param {
 
 pub trait ToSqlParam {
     fn to_value_blr_isnull(&self) -> (Vec<u8>, Vec<u8>, bool);
+
+    /// Confere o valor antes de montar o pacote (texto grande demais para o BLR de 16 bits,
+    /// por exemplo): recusar aqui evita um pacote desalinhado. Padrao: aceita.
+    fn validate(&self) -> Result<(), super::error::Error> {
+        Ok(())
+    }
 }
 
+/// Maior texto que o BLR (`blr_varying`/`blr_text`, tamanho em 16 bits) descreve.
+pub(crate) const MAX_TEXT_PARAM: usize = 65535;
+
 impl ToSqlParam for Param {
+    fn validate(&self) -> Result<(), super::error::Error> {
+        let too_long = |what: &str| {
+            Err(super::error::Error::ParamError(super::error::ParamError::new(&format!(
+                "{what} acima de {MAX_TEXT_PARAM} bytes: envie como BLOB"
+            ))))
+        };
+        match self {
+            Param::Text(s) if s.len() > MAX_TEXT_PARAM => too_long("texto"),
+            Param::Decimal(d) if d.to_string().len() > MAX_TEXT_PARAM => too_long("decimal"),
+            _ => Ok(()),
+        }
+    }
+
     fn to_value_blr_isnull(&self) -> (Vec<u8>, Vec<u8>, bool) {
         let mut value: Vec<u8> = Vec::new();
         let mut blr: Vec<u8> = Vec::new();
@@ -231,8 +253,13 @@ impl ToSqlParam for Param {
                     blr.write(&b).unwrap();
                 }
             }
-            Param::TimeStampTZ(_dt_tz) => {
-                // TODO:
+            Param::TimeStampTZ(dt_tz) => {
+                // Texto com o nome do fuso ("2025-12-01 10:00:00.0000 America/Sao_Paulo"): o
+                // servidor converte para TIMESTAMP WITH TIME ZONE (antes ia vazio, sem BLR).
+                let text = timestamp_tz_text(dt_tz);
+                let (b, v) = utils::bytes_to_blr(text.as_bytes());
+                value.write(&v).unwrap();
+                blr.write(&b).unwrap();
             }
             Param::Decimal(d) => {
                 let s = d.to_string();
@@ -254,12 +281,27 @@ impl ToSqlParam for Param {
     }
 }
 
+/// Texto do instante local com o nome do fuso, no formato que o Firebird le (fracao em 1/10000 s).
+pub(crate) fn timestamp_tz_text(dt: &chrono::DateTime<chrono_tz::Tz>) -> String {
+    use chrono::Timelike;
+    format!(
+        "{}.{:04} {}",
+        dt.naive_local().format("%Y-%m-%d %H:%M:%S"),
+        dt.nanosecond() / 100_000,
+        dt.timezone().name()
+    )
+}
+
 macro_rules! to_sql_param(
     ($t:ty) => (
         impl ToSqlParam for $t {
             #[inline]
             fn to_value_blr_isnull(&self) -> (Vec<u8>, Vec<u8>, bool) {
                 Param::from(*self).to_value_blr_isnull()
+            }
+            #[inline]
+            fn validate(&self) -> Result<(), super::error::Error> {
+                Param::from(*self).validate()
             }
         }
     )
@@ -279,3 +321,32 @@ to_sql_param!(&[u8]);
 to_sql_param!(chrono::DateTime<chrono_tz::Tz>);
 to_sql_param!(Decimal);
 to_sql_param!(bool);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn text_longer_than_the_16_bit_blr_is_refused_before_building_the_packet() {
+        assert!(Param::Text("a".repeat(65535)).validate().is_ok());
+        let error = Param::Text("a".repeat(65536)).validate().unwrap_err();
+        assert!(matches!(error, super::super::error::Error::ParamError(_)));
+        assert!(Param::Blob(vec![0; 100_000]).validate().is_ok());
+        assert!(Param::Long(1).validate().is_ok());
+    }
+
+    #[test]
+    fn timestamp_with_time_zone_is_sent_as_text_with_the_zone_name() {
+        let tz: chrono_tz::Tz = "America/Sao_Paulo".parse().unwrap();
+        let dt = tz.with_ymd_and_hms(2025, 12, 1, 10, 5, 7).unwrap();
+        assert_eq!(timestamp_tz_text(&dt), "2025-12-01 10:05:07.0000 America/Sao_Paulo");
+        let (value, blr, null) = Param::TimeStampTZ(dt).to_value_blr_isnull();
+        assert!(!null);
+        let text = "2025-12-01 10:05:07.0000 America/Sao_Paulo";
+        assert_eq!(&blr[..1], &[14]);
+        assert_eq!(u16::from_le_bytes([blr[1], blr[2]]) as usize, text.len());
+        assert!(value.starts_with(text.as_bytes()));
+        assert_eq!(value.len() % 4, 0);
+    }
+}

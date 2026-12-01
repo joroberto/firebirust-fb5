@@ -22,6 +22,7 @@
 
 #![allow(dead_code)]
 
+use super::error::ValueError;
 use std::io::prelude::*;
 use std::str;
 
@@ -209,7 +210,8 @@ pub fn bytes_to_f64(b: &[u8]) -> f64 {
     f64::from_ne_bytes(tmp)
 }
 
-pub fn bytes_to_naive_date(b: &[u8]) -> chrono::NaiveDate {
+pub fn bytes_to_naive_date(b: &[u8]) -> Result<chrono::NaiveDate, ValueError> {
+    let b = b.get(..4).ok_or_else(|| ValueError::new("DATE deve ter 4 bytes"))?;
     // Use i64 to prevent overflow with old dates
     let mut nday = bytes_to_bint32(b) as i64 + 678882;
     let century = (4 * nday - 1) / 146097;
@@ -231,68 +233,82 @@ pub fn bytes_to_naive_date(b: &[u8]) -> chrono::NaiveDate {
         year += 1;
     }
 
-    chrono::NaiveDate::from_ymd_opt(year, month as u32, day as u32).unwrap()
+    // Data que o chrono nao representa (valor corrompido ou fora da faixa): erro, nao panic.
+    chrono::NaiveDate::from_ymd_opt(year, month as u32, day as u32)
+        .ok_or_else(|| ValueError::new("DATE fora da faixa"))
 }
 
-pub fn bytes_to_naive_time(b: &[u8]) -> chrono::NaiveTime {
+pub fn bytes_to_naive_time(b: &[u8]) -> Result<chrono::NaiveTime, ValueError> {
+    let b = b.get(..4).ok_or_else(|| ValueError::new("TIME deve ter 4 bytes"))?;
     let n = bytes_to_buint32(b);
     let mut s = n / 10000;
     let mut m = s / 60;
     let h = m / 60;
     m = m % 60;
     s = s % 60;
-    chrono::NaiveTime::from_hms_nano_opt(h, m, s, (n % 10000) * 100000).unwrap()
+    chrono::NaiveTime::from_hms_nano_opt(h, m, s, (n % 10000) * 100000)
+        .ok_or_else(|| ValueError::new("TIME fora da faixa"))
 }
 
-pub fn bytes_to_time_tz(b: &[u8]) -> (chrono::NaiveTime, chrono_tz::Tz) {
-    // https://stackoverflow.com/questions/56050292/is-there-a-way-to-parse-a-timezone-abbreviation-into-a-timezone-offset-in-rust
-    let time = bytes_to_naive_time(&b[..4]);
-    let timezone: chrono_tz::Tz;
-    let offset: chrono_tz::Tz;
-    if &b[4..6] == b"\x00\x00" {
-        timezone = "UTC".parse().unwrap();
-        offset = timezone;
-    } else {
-        timezone = tz_map::timezone_name_by_id(bytes_to_buint16(&b[4..6]))
-            .parse()
-            .unwrap();
-        offset = tz_map::timezone_name_by_id(bytes_to_buint16(&b[6..8]))
-            .parse()
-            .unwrap();
+/// Zona do Firebird por id; id desconhecido (tabela interna mais velha que o servidor) e erro.
+fn zone_by_id(b: &[u8]) -> Result<chrono_tz::Tz, ValueError> {
+    let raw = b.get(..2).ok_or_else(|| ValueError::new("fuso truncado"))?;
+    let id = bytes_to_buint16(raw);
+    if id == 0 {
+        return Ok(chrono_tz::UTC);
     }
+    tz_map::timezone_name_by_id(id)
+        .and_then(|name| name.parse::<chrono_tz::Tz>().ok())
+        .ok_or_else(|| ValueError::new(&format!("fuso desconhecido (id {id})")))
+}
+
+/// Hora local -> instante: horario ambiguo (fim do horario de verao) fica com o primeiro; hora
+/// que nao existe (salto) e erro.
+fn resolve_local(
+    zone: chrono_tz::Tz,
+    dt: chrono::NaiveDateTime,
+) -> Result<chrono::DateTime<chrono_tz::Tz>, ValueError> {
+    match zone.from_local_datetime(&dt) {
+        chrono::LocalResult::Single(v) => Ok(v),
+        chrono::LocalResult::Ambiguous(first, _) => Ok(first),
+        chrono::LocalResult::None => Err(ValueError::new("hora local inexistente no fuso")),
+    }
+}
+
+pub fn bytes_to_time_tz(b: &[u8]) -> Result<(chrono::NaiveTime, chrono_tz::Tz), ValueError> {
+    if b.len() < 8 {
+        return Err(ValueError::new("TIME WITH TIME ZONE deve ter 8 bytes"));
+    }
+    let time = bytes_to_naive_time(&b[..4])?;
+    let timezone = zone_by_id(&b[4..6])?;
+    let offset = if &b[4..6] == b"\x00\x00" { timezone } else { zone_by_id(&b[6..8])? };
     let date = chrono::Utc::now().date_naive();
     let dt = chrono::NaiveDateTime::new(date, time);
-    let tz_aware = timezone
-        .from_local_datetime(&dt)
-        .unwrap()
-        .with_timezone(&offset);
-    (tz_aware.time(), offset)
+    let tz_aware = resolve_local(timezone, dt)?.with_timezone(&offset);
+    Ok((tz_aware.time(), offset))
 }
 
-pub fn bytes_to_naive_date_time(b: &[u8]) -> chrono::NaiveDateTime {
-    let date = bytes_to_naive_date(&b[..4]);
-    let time = bytes_to_naive_time(&b[4..]);
-
-    chrono::NaiveDateTime::new(date, time)
-}
-
-pub fn bytes_to_date_time_tz(b: &[u8]) -> chrono::DateTime<chrono_tz::Tz> {
-    let dt = bytes_to_naive_date_time(&b[..8]);
-    if &b[8..10] == b"\x00\x00" {
-        let timezone: chrono_tz::Tz = "UTC".parse().unwrap();
-        return timezone.from_local_datetime(&dt).unwrap();
+pub fn bytes_to_naive_date_time(b: &[u8]) -> Result<chrono::NaiveDateTime, ValueError> {
+    if b.len() < 8 {
+        return Err(ValueError::new("TIMESTAMP deve ter 8 bytes"));
     }
-    let timezone: chrono_tz::Tz = tz_map::timezone_name_by_id(bytes_to_buint16(&b[8..10]))
-        .parse()
-        .unwrap();
-    let offset: chrono_tz::Tz = tz_map::timezone_name_by_id(bytes_to_buint16(&b[10..12]))
-        .parse()
-        .unwrap();
+    let date = bytes_to_naive_date(&b[..4])?;
+    let time = bytes_to_naive_time(&b[4..8])?;
 
-    timezone
-        .from_local_datetime(&dt)
-        .unwrap()
-        .with_timezone(&offset)
+    Ok(chrono::NaiveDateTime::new(date, time))
+}
+
+pub fn bytes_to_date_time_tz(b: &[u8]) -> Result<chrono::DateTime<chrono_tz::Tz>, ValueError> {
+    if b.len() < 12 {
+        return Err(ValueError::new("TIMESTAMP WITH TIME ZONE deve ter 12 bytes"));
+    }
+    let dt = bytes_to_naive_date_time(&b[..8])?;
+    if &b[8..10] == b"\x00\x00" {
+        return resolve_local(chrono_tz::UTC, dt);
+    }
+    let timezone = zone_by_id(&b[8..10])?;
+    let offset = zone_by_id(&b[10..12])?;
+    Ok(resolve_local(timezone, dt)?.with_timezone(&offset))
 }
 
 /// Como `big_int_from_hex_string`, mas texto invalido vindo do servidor e `None`, nao panic.

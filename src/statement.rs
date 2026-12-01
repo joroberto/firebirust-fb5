@@ -141,6 +141,7 @@ impl Statement<'_> {
     pub(crate) fn bind_parameters(&mut self, params: &[&dyn ToSqlParam]) -> Result<(), Error> {
         self.params = Vec::new();
         for p in params.iter() {
+            p.validate()?;
             self.params.push(p.to_value_blr_isnull());
         }
         Ok(())
@@ -152,6 +153,7 @@ impl Statement<'_> {
     }
 
     pub(crate) fn put_parameter<T: ToSqlParam>(&mut self, param: T) -> Result<(), Error> {
+        param.validate()?;
         self.params.push(param.to_value_blr_isnull());
         Ok(())
     }

@@ -85,7 +85,8 @@ impl CellValueToVal<i64> for CellValue {
             CellValue::Short(v) => Ok(v.into()),
             CellValue::Long(v) => Ok(v.into()),
             CellValue::Int64(v) => Ok(v),
-            CellValue::Int128(v) => Ok(v as i64),
+            CellValue::Int128(v) => i64::try_from(v)
+                .map_err(|_| Error::ValueError(ValueError::new("INT128 fora da faixa de i64"))),
             CellValue::Decimal(v) => v.to_i64().ok_or_else(|| {
                 Error::ValueError(ValueError::new("Can't convert decimal to i64"))
             }),
@@ -96,13 +97,26 @@ impl CellValueToVal<i64> for CellValue {
 
 impl CellValueToVal<i32> for CellValue {
     fn to_val(self) -> Result<i32, Error> {
-        CellValueToVal::<i64>::to_val(self).map(|i| i as i32)
+        let wide = CellValueToVal::<i64>::to_val(self)?;
+        i32::try_from(wide)
+            .map_err(|_| Error::ValueError(ValueError::new("valor fora da faixa de i32")))
     }
 }
 
 impl CellValueToVal<i16> for CellValue {
     fn to_val(self) -> Result<i16, Error> {
-        CellValueToVal::<i64>::to_val(self).map(|i| i as i16)
+        let wide = CellValueToVal::<i64>::to_val(self)?;
+        i16::try_from(wide)
+            .map_err(|_| Error::ValueError(ValueError::new("valor fora da faixa de i16")))
+    }
+}
+
+impl CellValueToVal<i128> for CellValue {
+    fn to_val(self) -> Result<i128, Error> {
+        match self {
+            CellValue::Int128(v) => Ok(v),
+            other => CellValueToVal::<i64>::to_val(other).map(i128::from),
+        }
     }
 }
 
@@ -216,5 +230,22 @@ impl CellValueToVal<chrono::DateTime<chrono_tz::Tz>> for CellValue {
                 "Can't convert timestamp with time zone",
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrowing_is_checked_not_truncated() {
+        assert_eq!(CellValue::Long(70_000).to_val().map(|v: i32| v).unwrap(), 70_000);
+        assert!(matches!(CellValueToVal::<i16>::to_val(CellValue::Long(70_000)), Err(Error::ValueError(_))));
+        assert!(matches!(CellValueToVal::<i32>::to_val(CellValue::Int64(1 << 40)), Err(Error::ValueError(_))));
+        assert!(matches!(CellValueToVal::<i64>::to_val(CellValue::Int128(1i128 << 70)), Err(Error::ValueError(_))));
+        assert_eq!(CellValueToVal::<i16>::to_val(CellValue::Long(-5)).unwrap(), -5);
+        assert_eq!(CellValueToVal::<i64>::to_val(CellValue::Int128(-9)).unwrap(), -9);
+        assert_eq!(CellValueToVal::<i128>::to_val(CellValue::Int128(1i128 << 70)).unwrap(), 1i128 << 70);
+        assert_eq!(CellValueToVal::<i128>::to_val(CellValue::Short(3)).unwrap(), 3);
     }
 }
