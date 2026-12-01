@@ -60,6 +60,14 @@ fn get_prime() -> (BigInt, BigInt, BigInt) {
     (prime, g, k)
 }
 
+/// Chave publica do servidor aceitavel: B % N != 0 (senao o segredo de sessao e zero e o
+/// protocolo SRP exige recusar).
+pub fn valid_server_public(key_public_b: &BigInt) -> bool {
+    let (prime, _, _) = get_prime();
+    let reduced = ((key_public_b % &prime) + &prime) % &prime;
+    reduced != BigInt::from(0u32)
+}
+
 pub fn get_scramble(key_public_a: &BigInt, key_public_b: &BigInt) -> BigInt {
     // key_a:A client public ephemeral values
     // key_b:B server public ephemeral values

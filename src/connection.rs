@@ -133,7 +133,7 @@ impl Connection {
 
         // commit automatically
         wp.op_commit_retaining(trans_handle)?;
-        wp.op_response()?;
+        wp.op_response_end()?;
 
         Ok(())
     }
@@ -184,7 +184,7 @@ impl Connection {
     pub(crate) fn _commit(&self, trans_handle: i32) -> Result<(), Error> {
         let mut wp = self.wp.borrow_mut();
         wp.op_commit_retaining(trans_handle)?;
-        wp.op_response()?;
+        wp.op_response_end()?;
         Ok(())
     }
 
@@ -192,7 +192,7 @@ impl Connection {
     pub(crate) fn _commit_final(&self, trans_handle: i32) -> Result<(), Error> {
         let mut wp = self.wp.borrow_mut();
         wp.op_commit(trans_handle)?;
-        wp.op_response()?;
+        wp.op_response_end()?;
         Ok(())
     }
 
@@ -217,7 +217,7 @@ impl Connection {
     pub(crate) fn _rollback(&mut self, trans_handle: i32) -> Result<(), Error> {
         let mut wp = self.wp.borrow_mut();
         wp.op_rollback_retaining(trans_handle)?;
-        wp.op_response()?;
+        wp.op_response_end()?;
         Ok(())
     }
 
@@ -225,7 +225,7 @@ impl Connection {
     pub(crate) fn _rollback_final(&mut self, trans_handle: i32) -> Result<(), Error> {
         let mut wp = self.wp.borrow_mut();
         wp.op_rollback(trans_handle)?;
-        wp.op_response()?;
+        wp.op_response_end()?;
         Ok(())
     }
 
@@ -342,12 +342,18 @@ impl Connection {
 
     pub(crate) fn _free_statement(&self, stmt_handle: i32, drop_type: i32) -> () {
         let mut wp = self.wp.borrow_mut();
+        // Canal que ja falhou: nada a enviar nem a esperar.
+        if wp.channel_failed() {
+            return;
+        }
         // Silently ignore errors during cleanup - Drop implementations should never panic
         if let Ok(()) = wp.op_free_statement(stmt_handle, drop_type) {
             if (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
                 wp.lazy_response_count += 1;
             } else {
+                wp.begin_cleanup();
                 let _ = wp.op_response();
+                wp.end_cleanup();
             }
         }
     }
@@ -355,10 +361,16 @@ impl Connection {
     // methods for Transaction
     pub(crate) fn drop_transaction(&self, trans_handle: i32) -> () {
         let mut wp = self.wp.borrow_mut();
+        // Canal que ja falhou: nada a enviar nem a esperar (antes: mais um prazo inteiro).
+        if wp.channel_failed() {
+            return;
+        }
+        wp.begin_cleanup();
         // Silently ignore errors during cleanup - Drop implementations should never panic
         if let Ok(()) = wp.op_rollback(trans_handle) {
-            let _ = wp.op_response();
+            let _ = wp.op_response_end();
         }
+        wp.end_cleanup();
     }
 
     // ===== Event Methods (POST_EVENT support) =====

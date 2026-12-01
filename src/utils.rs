@@ -295,6 +295,11 @@ pub fn bytes_to_date_time_tz(b: &[u8]) -> chrono::DateTime<chrono_tz::Tz> {
         .with_timezone(&offset)
 }
 
+/// Como `big_int_from_hex_string`, mas texto invalido vindo do servidor e `None`, nao panic.
+pub fn try_big_int_from_hex_string(s: &[u8]) -> Option<BigInt> {
+    BigInt::parse_bytes(s, 16)
+}
+
 pub fn big_int_from_hex_string(s: &[u8]) -> BigInt {
     BigInt::parse_bytes(s, 16).unwrap()
 }
@@ -387,7 +392,10 @@ pub fn convert_time(hour: u32, minute: u32, second: u32, nanosecond: u32) -> [u8
     bint32_to_bytes(n as i32)
 }
 
-pub fn guess_wire_crypt(buf: &[u8]) -> (Vec<u8>, Vec<u8>) {
+/// Escolhe o plugin de criptografia de fio a partir do bloco do servidor. Bloco mal formado
+/// (tamanho que passa do fim, nonce curto) e erro, nunca panic nem "sem criptografia" calado.
+pub fn guess_wire_crypt(buf: &[u8]) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    let malformed = "bloco de criptografia de fio mal formado";
     let mut available_plugins = vec![];
     let mut plugin_nonce = vec![];
 
@@ -395,12 +403,12 @@ pub fn guess_wire_crypt(buf: &[u8]) -> (Vec<u8>, Vec<u8>) {
     while i < buf.len() {
         let k = buf[i];
         i += 1;
-        let ln = buf[i] as usize;
+        let ln = *buf.get(i).ok_or(malformed)? as usize;
         i += 1;
-        let v = &buf[i..i + ln];
+        let v = buf.get(i..i + ln).ok_or(malformed)?;
         i += ln;
         if k == 1 {
-            let s = str::from_utf8(v).unwrap();
+            let s = str::from_utf8(v).map_err(|_| malformed)?;
             available_plugins = s.split(' ').collect();
         } else if k == 3 {
             plugin_nonce.push(v);
@@ -408,18 +416,43 @@ pub fn guess_wire_crypt(buf: &[u8]) -> (Vec<u8>, Vec<u8>) {
     }
     if available_plugins.contains(&"ChaCha64") {
         for nonce in &plugin_nonce {
-            if &nonce[0..9] == b"ChaCha64\x00" {
-                return (b"ChaCha64".to_vec(), nonce[9..].to_vec());
+            if nonce.len() >= 9 && &nonce[0..9] == b"ChaCha64\x00" {
+                return Ok((b"ChaCha64".to_vec(), nonce[9..].to_vec()));
             }
         }
     } else if available_plugins.contains(&"ChaCha") {
         for nonce in &plugin_nonce {
-            if &nonce[0..7] == b"ChaCha\x00" {
-                return (b"ChaCha".to_vec(), nonce[7..(7 + 12)].to_vec());
+            if nonce.len() >= 7 && &nonce[0..7] == b"ChaCha\x00" {
+                return Ok((
+                    b"ChaCha".to_vec(),
+                    nonce.get(7..7 + 12).ok_or(malformed)?.to_vec(),
+                ));
             }
         }
     } else if available_plugins.contains(&"Arc4") {
-        return (b"Arc4".to_vec(), vec![]);
+        return Ok((b"Arc4".to_vec(), vec![]));
     }
-    return (vec![], vec![]);
+    Ok((vec![], vec![]))
+}
+
+#[test]
+fn guess_wire_crypt_rejects_malformed_blocks_without_panic() {
+    // tamanho declarado passa do fim
+    assert!(guess_wire_crypt(&[1, 9, b'A']).is_err());
+    // chave sem byte de tamanho
+    assert!(guess_wire_crypt(&[1]).is_err());
+    // nonce curto demais para o plugin
+    let mut block = vec![1, 6];
+    block.extend_from_slice(b"ChaCha");
+    block.extend_from_slice(&[3, 3, b'a', b'b', b'c']);
+    assert_eq!(guess_wire_crypt(&block).unwrap(), (vec![], vec![]));
+    let mut short = vec![1, 6];
+    short.extend_from_slice(b"ChaCha");
+    short.extend_from_slice(&[3, 9]);
+    short.extend_from_slice(b"ChaCha\x00ab");
+    assert!(guess_wire_crypt(&short).is_err());
+    assert_eq!(guess_wire_crypt(&[]).unwrap(), (vec![], vec![]));
+    let mut arc4 = vec![1, 4];
+    arc4.extend_from_slice(b"Arc4");
+    assert_eq!(guess_wire_crypt(&arc4).unwrap(), (b"Arc4".to_vec(), vec![]));
 }

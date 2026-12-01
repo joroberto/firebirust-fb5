@@ -344,7 +344,9 @@ impl WireProtocolAsync {
         let (encrypt_plugin, nonce) = if opcode == OP_COND_ACCEPT {
             self.op_cont_auth(&auth_data).await?;
             let (_, _, buf) = self.op_response().await?;
-            utils::guess_wire_crypt(&buf)
+            utils::guess_wire_crypt(&buf).map_err(|m| {
+                Error::FirebirdError(crate::error::FirebirdError::new(m, 0))
+            })?
         } else {
             (Vec::new(), Vec::new())
         };

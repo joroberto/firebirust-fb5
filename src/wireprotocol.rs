@@ -83,6 +83,10 @@ pub struct WireProtocol {
     timezone: String,
 }
 
+/// Prazo de leitura/escrita das operacoes de limpeza (detach, rollback, free) numa conexao
+/// que ainda parece saudavel.
+const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Falha de protocolo (servidor fora do esperado): erro comum, nunca panic.
 fn protocol_error(message: &str) -> Error {
     Error::FirebirdError(FirebirdError::new(message, 0))
@@ -216,6 +220,9 @@ impl WireProtocol {
         let mut gds_codes: HashSet<u32> = HashSet::new();
         let mut num_arg = 0;
         let mut message = String::new();
+        // Argumentos que seguem um isc_arg_warning pertencem ao aviso: sao consumidos para
+        // manter o fluxo alinhado, mas nao viram erro, mensagem nem codigo SQL.
+        let mut in_warning = false;
 
         let mut n = utils::bytes_to_buint32(&self.recv_packets(4)?);
         while n != ISC_ARG_END {
@@ -223,37 +230,61 @@ impl WireProtocol {
                 ISC_ARG_GDS => {
                     gds_code = utils::bytes_to_buint32(&self.recv_packets(4)?);
                     if gds_code != 0 {
+                        in_warning = false;
                         gds_codes.insert(gds_code);
                         message.push_str(errmsgs::error_message_by_id(gds_code));
                         num_arg = 0;
                     }
                 }
+                ISC_ARG_WARNING => {
+                    // Mesmo formato do isc_arg_gds (codigo de 4 bytes).
+                    let code = utils::bytes_to_buint32(&self.recv_packets(4)?);
+                    if code != 0 {
+                        in_warning = true;
+                        num_arg = 0;
+                    }
+                }
                 ISC_ARG_NUMBER => {
                     let num = utils::bytes_to_buint32(&self.recv_packets(4)?);
-                    if gds_code == 335544436 {
-                        sql_code = num as i32;
-                    }
                     num_arg += 1;
-                    let place_folder = format!("@{}", num_arg);
-                    message = message.replace(&place_folder, &num.to_string());
+                    if !in_warning {
+                        if gds_code == 335544436 {
+                            sql_code = num as i32;
+                        }
+                        let place_folder = format!("@{}", num_arg);
+                        message = message.replace(&place_folder, &num.to_string());
+                    }
                 }
                 ISC_ARG_STRING => {
                     let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?);
                     let s = utils::bytes_to_str(&self.recv_packets_alignment(nbytes as usize)?);
                     num_arg += 1;
-                    let place_folder = format!("@{}", num_arg);
-                    message = message.replace(&place_folder, &s);
+                    if !in_warning {
+                        let place_folder = format!("@{}", num_arg);
+                        message = message.replace(&place_folder, &s);
+                    }
                 }
                 ISC_ARG_INTERPRETED => {
                     let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?);
                     let s = utils::bytes_to_str(&self.recv_packets_alignment(nbytes as usize)?);
-                    message.push_str(&s);
+                    if !in_warning {
+                        message.push_str(&s);
+                    }
                 }
                 ISC_ARG_SQL_STATE => {
                     let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?);
                     self.recv_packets_alignment(nbytes as usize)?; // skip status code
                 }
-                _ => break,
+                ISC_ARG_UNIX | ISC_ARG_WIN32 | ISC_ARG_NEXT_MACH => {
+                    // Codigo de erro do sistema operacional: um inteiro.
+                    self.recv_packets(4)?;
+                }
+                _ => {
+                    // Tag que o XDR do Firebird nao define: nao ha como saber quantos bytes
+                    // ela ocupa, entao o resto do fluxo nao e confiavel.
+                    self.channel.mark_failed();
+                    return Err(protocol_error("argumento desconhecido no status vector"));
+                }
             }
 
             n = utils::bytes_to_buint32(&self.recv_packets(4)?);
@@ -337,7 +368,17 @@ impl WireProtocol {
 
         if data.len() == 0 {
             self.op_cont_auth(&utils::big_int_to_bytes(client_public))?;
-            if utils::bytes_to_buint32(&self.recv_packets(4)?) != OP_CONT_AUTH {
+            let mut reply = utils::bytes_to_buint32(&self.recv_packets(4)?);
+            while reply == OP_DUMMY {
+                reply = utils::bytes_to_buint32(&self.recv_packets(4)?);
+            }
+            if reply == OP_RESPONSE {
+                // Recusa do servidor (usuario inexistente, plugin nao aceito): erro dele.
+                self.parse_op_response()?;
+                return Err(protocol_error("op_response sem erro na autenticacao"));
+            }
+            if reply != OP_CONT_AUTH {
+                self.channel.mark_failed();
                 return Err(protocol_error("op_cont_auth esperado na autenticacao"));
             }
 
@@ -354,10 +395,21 @@ impl WireProtocol {
             ln = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
             self.recv_packets_alignment(ln)?;
         }
+        // Dados de autenticacao do servidor: [u16 tamanho do sal][sal][u16][B em hexa]. Servidor
+        // que manda menos (ou nada) e erro de autenticacao, nunca panic.
+        if data.len() < 2 {
+            return Err(protocol_error("dados de autenticacao vazios"));
+        }
         ln = utils::bytes_to_uint16(&data[..2]) as usize;
+        if data.len() < 4 + ln {
+            return Err(protocol_error("dados de autenticacao truncados"));
+        }
         let servre_salt = &data[2..2 + ln];
-        let server_public =
-            utils::big_int_from_hex_string(&utils::bytes_to_str(&data[4 + ln..]).as_bytes());
+        let server_public = utils::try_big_int_from_hex_string(
+            utils::bytes_to_str(&data[4 + ln..]).as_bytes(),
+        )
+        .filter(srp::valid_server_public)
+        .ok_or_else(|| protocol_error("chave publica do servidor invalida"))?;
         let (auth_data, session_key) = srp::get_client_proof(
             &username.to_uppercase(),
             password,
@@ -371,7 +423,7 @@ impl WireProtocol {
         let (encrypt_plugin, nonce) = if opcode == OP_COND_ACCEPT {
             self.op_cont_auth(&auth_data)?;
             let (_, _, buf) = self.op_response()?;
-            utils::guess_wire_crypt(&buf)
+            utils::guess_wire_crypt(&buf).map_err(protocol_error)?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -1101,17 +1153,26 @@ impl WireProtocol {
         xsqlda: &[XSQLVar],
     ) -> Result<(Vec<Vec<CellValue>>, bool), Error> {
         debug_print!("op_fetch_response()");
-        let mut opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
-        while opcode == OP_DUMMY {
-            opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
-        }
+        let mut opcode = self.next_opcode()?;
         while opcode == OP_RESPONSE && self.lazy_response_count > 0 {
             self.lazy_response_count -= 1;
-            self.parse_op_response()?;
-            opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
+            // Limpeza lazy (fechar cursor/statement) que falhou: o quadro veio inteiro, o
+            // fluxo segue alinhado e o erro dela nao e o desta leitura. Falha de I/O ou de
+            // protocolo para tudo.
+            if let Err(e) = self.parse_op_response()
+                && (self.channel.is_failed() || !matches!(e, Error::FirebirdError(_)))
+            {
+                self.lazy_response_count = 0;
+                return Err(e);
+            }
+            opcode = self.next_opcode()?;
         }
 
         if opcode != OP_FETCH_RESPONSE {
+            if opcode != OP_RESPONSE {
+                self.channel.mark_failed();
+                return Err(protocol_error("opcode inesperado no inicio do fetch"));
+            }
             self.parse_op_response()?;
             return Err(Error::FirebirdError(FirebirdError::new(
                 "op fetch response error",
@@ -1155,7 +1216,20 @@ impl WireProtocol {
                 }
             }
             rows.push(row);
-            let _op_code = utils::bytes_to_buint32(&self.recv_packets(4)?);
+            // Cada linha traz o proprio cabecalho: nunca descartar o opcode. Um op_response de
+            // erro no meio do fetch (cursor abortado) era lido como "status 0, sem linhas" e
+            // o resto do quadro corrompia o fluxo.
+            match self.next_opcode()? {
+                OP_FETCH_RESPONSE => {}
+                OP_RESPONSE => {
+                    self.parse_op_response()?;
+                    return Err(protocol_error("op_response sem erro no meio das linhas"));
+                }
+                _ => {
+                    self.channel.mark_failed();
+                    return Err(protocol_error("opcode inesperado entre linhas do fetch"));
+                }
+            }
             status = utils::bytes_to_buint32(&self.recv_packets(4)?);
             count = utils::bytes_to_buint32(&self.recv_packets(4)?);
         }
@@ -1293,8 +1367,10 @@ impl WireProtocol {
         // Set socket read timeout
         self.channel.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms as u64)))?;
 
-        // Try to receive opcode
+        // Try to receive opcode (timeout aqui e o fim normal da espera, nao falha do canal)
+        self.channel.set_tolerate_timeout(true);
         let result = self.recv_packets(4);
+        self.channel.set_tolerate_timeout(false);
 
         // Reset timeout to blocking
         self.channel.restore_read_timeout()?;
@@ -1340,25 +1416,81 @@ impl WireProtocol {
         }
     }
 
-    pub fn op_response(&mut self) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
-        debug_print!("op_response()");
+    /// Proximo opcode de resposta, pulando keepalives (`OP_DUMMY`).
+    fn next_opcode(&mut self) -> Result<u32, Error> {
         let mut opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
         while opcode == OP_DUMMY {
             opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
         }
+        Ok(opcode)
+    }
+
+    pub fn op_response(&mut self) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
+        self.op_response_with(false)
+    }
+
+    /// Resposta de commit/rollback: um erro numa limpeza lazy pendente (fechar cursor, soltar
+    /// statement) NAO faz o fim da transacao parecer ter falhado; vale a resposta dele.
+    pub fn op_response_end(&mut self) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
+        self.op_response_with(true)
+    }
+
+    fn op_response_with(
+        &mut self,
+        lazy_errors_do_not_fail: bool,
+    ) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
+        debug_print!("op_response()");
+        let mut opcode = self.next_opcode()?;
+        let mut lazy_error: Option<Error> = None;
         while opcode == OP_RESPONSE && self.lazy_response_count > 0 {
             self.lazy_response_count -= 1;
-            self.parse_op_response()?;
-            opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
+            if let Err(e) = self.parse_op_response() {
+                // Quadro completo de erro SQL: o fluxo segue alinhado e a resposta propria
+                // desta operacao ainda esta no fio; guarda o primeiro e continua. Falha de
+                // I/O ou de protocolo para tudo.
+                if self.channel.is_failed() || !matches!(e, Error::FirebirdError(_)) {
+                    self.lazy_response_count = 0;
+                    return Err(e);
+                }
+                lazy_error.get_or_insert(e);
+            }
+            opcode = self.next_opcode()?;
         }
 
         if opcode != OP_RESPONSE {
-            Err(Error::FirebirdError(FirebirdError::new(
+            self.channel.mark_failed();
+            return Err(Error::FirebirdError(FirebirdError::new(
                 "Authentication error",
                 0,
-            )))
-        } else {
-            self.parse_op_response()
+            )));
+        }
+        let own = self.parse_op_response();
+        match (own, lazy_error) {
+            (Ok(v), None) => Ok(v),
+            (Ok(v), Some(e)) => {
+                if lazy_errors_do_not_fail {
+                    Ok(v)
+                } else {
+                    Err(e)
+                }
+            }
+            (Err(e), _) => Err(e),
+        }
+    }
+
+    /// O canal ja falhou: nada de enviar/ler limpeza (cada tentativa esperaria um prazo inteiro).
+    pub(crate) fn channel_failed(&self) -> bool {
+        self.channel.is_failed()
+    }
+
+    /// Prazo curto para operacoes de limpeza; volte com `end_cleanup`.
+    pub(crate) fn begin_cleanup(&mut self) {
+        self.channel.set_cleanup_timeout(CLEANUP_TIMEOUT);
+    }
+
+    pub(crate) fn end_cleanup(&mut self) {
+        if !self.channel.is_failed() {
+            self.channel.restore_timeouts();
         }
     }
 
@@ -1514,9 +1646,262 @@ impl WireProtocol {
 
 impl Drop for WireProtocol {
     fn drop(&mut self) {
+        // Canal que ja falhou: o socket fecha ao soltar, sem esperar resposta do servidor.
+        if self.channel.is_failed() {
+            return;
+        }
+        // Conexao saudavel: o detach tem prazo curto, nao o prazo cheio de socket.
+        self.channel.set_cleanup_timeout(CLEANUP_TIMEOUT);
         // Silently ignore errors during cleanup - Drop implementations should never panic
         if let Ok(()) = self.op_detach() {
             let _ = self.op_response();
         }
+    }
+}
+
+/// Testes do fluxo de fio contra um servidor falso em loopback: sem Firebird, bytes exatos.
+#[cfg(test)]
+mod fluxo_de_fio {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn u32b(n: u32) -> Vec<u8> {
+        n.to_be_bytes().to_vec()
+    }
+    fn xdr(b: &[u8]) -> Vec<u8> {
+        let mut v = u32b(b.len() as u32);
+        v.extend_from_slice(b);
+        v.extend(std::iter::repeat_n(0u8, (4 - b.len() % 4) % 4));
+        v
+    }
+    /// op_response: opcode, handle, oid(8), buffer vazio e o status vector dado.
+    fn response(handle: u32, status: &[u8]) -> Vec<u8> {
+        let mut v = u32b(OP_RESPONSE);
+        v.extend(u32b(handle));
+        v.extend([0u8; 8]);
+        v.extend(xdr(b""));
+        v.extend_from_slice(status);
+        v.extend(u32b(ISC_ARG_END));
+        v
+    }
+    fn gds_error() -> Vec<u8> {
+        let mut v = u32b(ISC_ARG_GDS);
+        v.extend(u32b(335544321));
+        v
+    }
+
+    /// WireProtocol ligado a um servidor que escreve `bytes` e depois fica calado.
+    fn wire(bytes: Vec<u8>, socket_timeout: u64) -> WireProtocol {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(&bytes);
+                thread::sleep(Duration::from_secs(8));
+            }
+        });
+        let params = ConnParams {
+            host: "127.0.0.1".into(),
+            port,
+            username: "u".into(),
+            password: "p".into(),
+            db_name: "db".into(),
+        };
+        let mut options = HashMap::new();
+        options.insert("timezone".to_owned(), String::new());
+        options.insert("socket_timeout".to_owned(), socket_timeout.to_string());
+        WireProtocol::new(&params, &options).unwrap()
+    }
+
+    #[test]
+    fn warning_and_os_error_tags_are_consumed_so_the_next_frame_stays_aligned() {
+        // Aviso puro (isc_arg_warning + codigo + argumento) NAO e erro e nao deixa bytes.
+        let mut warning = u32b(ISC_ARG_WARNING);
+        warning.extend(u32b(335544322));
+        warning.extend(u32b(ISC_ARG_STRING));
+        warning.extend(xdr(b"abc"));
+        let mut bytes = response(5, &warning);
+        // Erro com codigo do sistema (win32) no meio: continua sendo erro, e alinhado.
+        let mut with_os = gds_error();
+        with_os.extend(u32b(ISC_ARG_WIN32));
+        with_os.extend(u32b(10054));
+        bytes.extend(response(6, &with_os));
+        bytes.extend(response(7, &[]));
+        let mut wp = wire(bytes, 3);
+        assert_eq!(wp.op_response().unwrap().0, 5);
+        assert!(matches!(wp.op_response(), Err(Error::FirebirdError(_))));
+        assert_eq!(wp.op_response().unwrap().0, 7, "fluxo desalinhado");
+        assert!(!wp.channel_failed());
+    }
+
+    #[test]
+    fn unknown_status_tag_is_a_protocol_error_and_marks_the_channel() {
+        let mut wp = wire(response(1, &u32b(9999)), 3);
+        let error = wp.op_response().unwrap_err();
+        assert!(matches!(error, Error::FirebirdError(ref e) if e.message.contains("status vector")));
+        assert!(wp.channel_failed());
+    }
+
+    #[test]
+    fn an_error_between_fetch_rows_is_an_error_not_a_truncated_success() {
+        // Cabecalho da 1a linha (status 0, 1 linha, sem colunas) e depois, no lugar do
+        // cabecalho da 2a, um op_response de erro (cursor abortado).
+        let mut bytes = u32b(OP_FETCH_RESPONSE);
+        bytes.extend(u32b(0));
+        bytes.extend(u32b(1));
+        bytes.extend(response(0, &gds_error()));
+        let mut wp = wire(bytes, 3);
+        assert!(matches!(
+            wp.op_fetch_response(&[]),
+            Err(Error::FirebirdError(_))
+        ));
+    }
+
+    #[test]
+    fn keepalive_between_fetch_rows_is_skipped() {
+        let mut bytes = u32b(OP_FETCH_RESPONSE);
+        bytes.extend(u32b(0));
+        bytes.extend(u32b(1));
+        bytes.extend(u32b(OP_DUMMY));
+        bytes.extend(u32b(OP_FETCH_RESPONSE));
+        bytes.extend(u32b(100)); // fim do cursor
+        bytes.extend(u32b(0));
+        let mut wp = wire(bytes, 3);
+        let (rows, more) = wp.op_fetch_response(&[]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!more);
+    }
+
+    #[test]
+    fn lazy_drain_skips_keepalive_and_a_lazy_error_never_hides_the_commit_response() {
+        let build = || {
+            let mut bytes = response(0, &gds_error()); // limpeza lazy 1: erro SQL
+            bytes.extend(u32b(OP_DUMMY)); // keepalive no meio
+            bytes.extend(response(0, &[])); // limpeza lazy 2: ok
+            bytes.extend(response(42, &[])); // a resposta do proprio commit
+            bytes.extend(response(43, &[])); // o que vem depois
+            bytes
+        };
+        // Commit/rollback: o erro da limpeza nao o derruba; a resposta dele e a lida.
+        let mut wp = wire(build(), 3);
+        wp.lazy_response_count = 2;
+        assert_eq!(wp.op_response_end().unwrap().0, 42);
+        assert_eq!(wp.lazy_response_count, 0);
+        assert_eq!(wp.op_response().unwrap().0, 43, "fluxo alinhado");
+        // Operacao comum: o erro lazy aparece, mas a resposta propria foi consumida.
+        let mut wp = wire(build(), 3);
+        wp.lazy_response_count = 2;
+        assert!(matches!(wp.op_response(), Err(Error::FirebirdError(_))));
+        assert_eq!(wp.op_response().unwrap().0, 43, "fluxo alinhado");
+    }
+
+    #[test]
+    fn failed_channel_is_dropped_at_once_and_a_healthy_one_has_a_short_cleanup_deadline() {
+        // Servidor mudo e prazo de socket de 1 s: a leitura falha e o canal fica marcado.
+        let mut wp = wire(Vec::new(), 1);
+        assert!(wp.op_response().is_err());
+        assert!(wp.channel_failed());
+        let started = Instant::now();
+        drop(wp);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "drop de canal falho nao espera: {:?}",
+            started.elapsed()
+        );
+        // Canal saudavel com prazo de socket de 30 s: o detach espera so o prazo de limpeza.
+        let wp = wire(Vec::new(), 30);
+        let started = Instant::now();
+        drop(wp);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "detach usou o prazo cheio: {:?}",
+            started.elapsed()
+        );
+    }
+
+    // ---- handshake contra servidor falso que fala mais de uma vez
+    fn handshake_server(second_reply: Vec<u8>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                // op_accept_data, plugin Srp, sem dados: o cliente tem de mandar op_cont_auth.
+                let mut accept = u32b(94);
+                accept.extend([0, 0, 0, 17]);
+                accept.extend(u32b(1));
+                accept.extend(u32b(5));
+                accept.extend(u32b(0));
+                accept.extend(xdr(b"Srp"));
+                accept.extend(u32b(0));
+                accept.extend(u32b(0));
+                let _ = stream.write_all(&accept);
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&second_reply);
+                thread::sleep(Duration::from_secs(2));
+            }
+        });
+        port
+    }
+
+    fn connect_to(port: u16) -> Result<crate::Connection, Error> {
+        crate::Connection::connect(&format!(
+            "firebird://u:p@127.0.0.1:{port}/db?socket_timeout=3&auth_plugin_name=Srp"
+        ))
+    }
+
+    #[test]
+    fn empty_auth_data_after_cont_auth_is_an_error_not_a_panic() {
+        // op_cont_auth com dados vazios (antes: slice fora dos limites).
+        let mut reply = u32b(OP_CONT_AUTH);
+        reply.extend(xdr(b""));
+        reply.extend(xdr(b"Srp"));
+        reply.extend(xdr(b""));
+        reply.extend(xdr(b""));
+        let port = handshake_server(reply);
+        match connect_to(port) {
+            Err(Error::FirebirdError(e)) => assert!(e.message.contains("autenticacao")),
+            other => panic!("esperava erro de autenticacao: {:?}", other.err()),
+        }
+    }
+
+    #[test]
+    fn server_refusal_after_cont_auth_surfaces_its_error() {
+        // Usuario inexistente: o servidor responde op_response de erro no lugar do op_cont_auth.
+        let port = handshake_server(response(0, &gds_error()));
+        assert!(matches!(
+            connect_to(port),
+            Err(Error::FirebirdError(ref e)) if e.message.contains("arithmetic")
+        ));
+    }
+
+    #[test]
+    fn truncated_auth_data_and_zero_server_key_are_errors() {
+        // dados dizem sal de 200 bytes mas so ha 3
+        let mut data = vec![0u8, 200, b'a', b'b', b'c'];
+        let mut reply = u32b(OP_CONT_AUTH);
+        reply.extend(xdr(&data));
+        reply.extend(xdr(b"Srp"));
+        reply.extend(xdr(b""));
+        reply.extend(xdr(b""));
+        assert!(matches!(
+            connect_to(handshake_server(reply)),
+            Err(Error::FirebirdError(ref e)) if e.message.contains("truncados")
+        ));
+        // sal vazio e B = 0
+        data = vec![0u8, 0, 0, 1, b'0'];
+        let mut reply = u32b(OP_CONT_AUTH);
+        reply.extend(xdr(&data));
+        reply.extend(xdr(b"Srp"));
+        reply.extend(xdr(b""));
+        reply.extend(xdr(b""));
+        assert!(matches!(
+            connect_to(handshake_server(reply)),
+            Err(Error::FirebirdError(ref e)) if e.message.contains("chave publica")
+        ));
     }
 }

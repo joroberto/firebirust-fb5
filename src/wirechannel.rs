@@ -35,6 +35,12 @@ pub struct WireChannel {
     /// Prazo de leitura/escrita configurado na conexao (None = sem prazo); um
     /// `set_read_timeout` temporario volta para este valor, nao para "sem prazo".
     socket_timeout: Option<Duration>,
+    /// Qualquer falha de leitura/escrita (ou desalinhamento do protocolo) deixa o canal
+    /// inutilizavel: os `Drop` de transacao/statement/conexao nao tentam mais falar com ele
+    /// (cada tentativa esperaria mais um prazo inteiro de socket).
+    io_failed: bool,
+    /// `wait_for_event` espera de proposito com prazo curto: timeout ali nao e falha.
+    tolerate_timeout: bool,
     reader: BufReader<TcpStream>,
     writer: BufWriter<TcpStream>,
     read_buf: VecDeque<u8>,  // VecDeque for O(1) pop_front
@@ -86,6 +92,8 @@ impl WireChannel {
         Ok(WireChannel {
             stream,
             socket_timeout,
+            io_failed: false,
+            tolerate_timeout: false,
             reader,
             writer,
             read_buf: VecDeque::with_capacity(BUFFER_SIZE),
@@ -98,14 +106,91 @@ impl WireChannel {
 
     /// Set read timeout for the underlying socket
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> Result<(), Error> {
-        self.stream.set_read_timeout(timeout)?;
+        self.apply_read_timeout(timeout)?;
         Ok(())
+    }
+
+    /// O leitor e o escritor usam copias (`try_clone`) do socket; no Windows uma mudanca de
+    /// prazo feita so na copia original nao chega a elas. Aplica nas tres.
+    fn apply_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.stream.set_read_timeout(timeout)?;
+        self.reader.get_ref().set_read_timeout(timeout)?;
+        self.writer.get_ref().set_read_timeout(timeout)
+    }
+
+    fn apply_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.stream.set_write_timeout(timeout)?;
+        self.reader.get_ref().set_write_timeout(timeout)?;
+        self.writer.get_ref().set_write_timeout(timeout)
     }
 
     /// Volta ao prazo de leitura da conexao (depois de um `set_read_timeout` temporario).
     pub fn restore_read_timeout(&self) -> Result<(), Error> {
-        self.stream.set_read_timeout(self.socket_timeout)?;
+        self.apply_read_timeout(self.socket_timeout)?;
         Ok(())
+    }
+
+    /// O canal ja falhou (I/O ou protocolo): nao falar mais com ele.
+    pub fn is_failed(&self) -> bool {
+        self.io_failed
+    }
+
+    /// Marca o canal como inutilizavel (resposta fora do protocolo: o fluxo nao e confiavel).
+    pub fn mark_failed(&mut self) {
+        self.io_failed = true;
+    }
+
+    pub fn set_tolerate_timeout(&mut self, tolerate: bool) {
+        self.tolerate_timeout = tolerate;
+    }
+
+    /// Prazo curto de leitura e escrita para limpeza (`Drop`) de conexao saudavel.
+    pub fn set_cleanup_timeout(&self, limit: Duration) {
+        let _ = self.apply_read_timeout(Some(limit));
+        let _ = self.apply_write_timeout(Some(limit));
+    }
+
+    /// Volta aos prazos configurados na conexao (leitura e escrita).
+    pub fn restore_timeouts(&self) {
+        let _ = self.apply_read_timeout(self.socket_timeout);
+        let _ = self.apply_write_timeout(self.socket_timeout);
+    }
+
+    fn note_failure(&mut self, error: &Error) {
+        if let Error::IoError(io) = error
+            && self.tolerate_timeout
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            )
+        {
+            return;
+        }
+        self.io_failed = true;
+    }
+
+    pub fn read(&mut self, n: usize) -> Result<Vec<u8>, Error> {
+        let result = self.read_raw(n);
+        if let Err(e) = &result {
+            self.note_failure(e);
+        }
+        result
+    }
+
+    pub fn write(&mut self, buf: &[u8]) -> Result<(), Error> {
+        let result = self.write_raw(buf);
+        if let Err(e) = &result {
+            self.note_failure(e);
+        }
+        result
+    }
+
+    pub fn flush(&mut self) -> Result<(), Error> {
+        let result = self.flush_raw();
+        if let Err(e) = &result {
+            self.note_failure(e);
+        }
+        result
     }
 
     /// Enable wire compression
@@ -132,7 +217,7 @@ impl WireChannel {
         }
     }
 
-    pub fn read(&mut self, n: usize) -> Result<Vec<u8>, Error> {
+    fn read_raw(&mut self, n: usize) -> Result<Vec<u8>, Error> {
         // Fill buffer if needed
         while self.read_buf.len() < n {
             let mut input_buf = [0u8; 8192];
@@ -170,7 +255,7 @@ impl WireChannel {
         Ok(v)
     }
 
-    pub fn write(&mut self, buf: &[u8]) -> Result<(), Error> {
+    fn write_raw(&mut self, buf: &[u8]) -> Result<(), Error> {
         // Apply compression first if enabled
         let compressed = if self.compressed {
             if let Some(ref mut comp) = self.compressor {
@@ -191,7 +276,7 @@ impl WireChannel {
         Ok(())
     }
 
-    pub fn flush(&mut self) -> Result<(), Error> {
+    fn flush_raw(&mut self) -> Result<(), Error> {
         self.writer.flush()?;
         Ok(())
     }
