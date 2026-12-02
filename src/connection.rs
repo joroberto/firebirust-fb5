@@ -832,17 +832,14 @@ pub(crate) mod tests_tx {
     }
 
     #[test]
-    fn select_for_update_and_returning_cursors_are_pending_work_but_a_pure_select_is_not() {
+    fn without_autocommit_every_execution_is_pending_work_select_included() {
         let fetch_end = || {
             let mut v = 66u32.to_be_bytes().to_vec(); // op_fetch_response
             v.extend(100u32.to_be_bytes()); // fim do cursor
             v.extend(0u32.to_be_bytes());
             v
         };
-        for (stmt_type, dirty) in [
-            (ISC_INFO_SQL_STMT_SELECT, false),
-            (ISC_INFO_SQL_STMT_SELECT_FOR_UPD, true),
-        ] {
+        for stmt_type in [ISC_INFO_SQL_STMT_SELECT, ISC_INFO_SQL_STMT_SELECT_FOR_UPD] {
             let mut bytes = response(11, &[]);
             bytes.extend(response(5, &[]));
             bytes.extend(response_buf(0, &describe_with_column(stmt_type), &[]));
@@ -855,8 +852,30 @@ pub(crate) mod tests_tx {
                 let mut stmt = conn.prepare_no_autocommit("SELECT A FROM T").unwrap();
                 assert_eq!(stmt.query(()).unwrap().count(), 0);
             }
-            assert_eq!(conn.dirty.get(), dirty, "stmt_type {stmt_type}");
+            assert!(conn.dirty.get(), "stmt_type {stmt_type}");
         }
+    }
+
+    #[test]
+    fn with_autocommit_a_select_is_not_pending_work() {
+        let mut bytes = response(11, &[]);
+        bytes.extend(response(5, &[]));
+        bytes.extend(response_buf(0, &describe_with_column(ISC_INFO_SQL_STMT_SELECT), &[]));
+        bytes.extend(response(0, &[])); // execute
+        let mut v = 66u32.to_be_bytes().to_vec(); // op_fetch_response, fim do cursor
+        v.extend(100u32.to_be_bytes());
+        v.extend(0u32.to_be_bytes());
+        bytes.extend(v);
+        bytes.extend(response(0, &[])); // free_statement DSQL_CLOSE
+        bytes.extend(response(0, &[])); // commit do autocommit
+        bytes.extend(response(0, &[])); // free_statement do Drop
+        let mut conn = connection(bytes);
+        {
+            let mut stmt = conn.prepare("SELECT A FROM T").unwrap();
+            assert_eq!(stmt.query(()).unwrap().count(), 0);
+        }
+        assert!(!conn.dirty.get());
+        assert_eq!(conn.test_default_handle(), -1, "autocommit encerra a transacao padrao");
     }
 
 }
