@@ -113,7 +113,8 @@ pub struct Statement<'conn> {
     pub(crate) xsqlda: Vec<XSQLVar>,
     autocommit: bool,
     params: Vec<(Vec<u8>, Vec<u8>, bool)>,
-    last_rowcount: usize,
+    /// Linhas afetadas/lidas pela ultima execucao; `None` = o servidor nao informou.
+    last_affected: Option<usize>,
 }
 
 impl Statement<'_> {
@@ -133,7 +134,7 @@ impl Statement<'_> {
             xsqlda,
             autocommit,
             params: Vec::new(),
-            last_rowcount: 0,
+            last_affected: Some(0),
         }
     }
 
@@ -221,6 +222,16 @@ impl Statement<'_> {
     }
 
     pub fn query<P: Params>(&mut self, params: P) -> Result<Rows, Error> {
+        let result = self.query_inner(params);
+        // Erro num statement com autocommit: a transacao padrao nao fica aberta (desde que nao
+        // haja trabalho pendente de statements sem autocommit nem snapshot mantido).
+        if result.is_err() && should_autocommit(self.autocommit, self.explicit_trans) {
+            self.conn.release_default_if_clean();
+        }
+        result
+    }
+
+    fn query_inner<P: Params>(&mut self, params: P) -> Result<Rows, Error> {
         params.__bind_in(self)?;
         let mut rows: VecDeque<Vec<CellValue>> = VecDeque::new();
         let trans = self.trans()?;
@@ -250,10 +261,10 @@ impl Statement<'_> {
 
             self.resolve_blobs(&mut rows, trans)?;
             self.conn._free_statement(self.stmt_handle, DSQL_CLOSE);
-            self.last_rowcount = rows.len();
+            self.last_affected = Some(rows.len());
             // Autocommit na transacao padrao: fim da leitura encerra a transacao.
             if should_autocommit(self.autocommit, self.explicit_trans) {
-                self.conn.commit()?;
+                self.conn.finish_autocommit()?;
             }
         } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
             // EXECUTE PROCEDURE com saida e DML ... RETURNING: uma linha so, por op_execute2.
@@ -269,19 +280,23 @@ impl Statement<'_> {
                 rows.push_back(row);
             }
             self.resolve_blobs(&mut rows, trans)?;
-            self.last_rowcount = rows.len();
+            self.last_affected = Some(rows.len());
             if should_autocommit(self.autocommit, self.explicit_trans) {
-                self.conn.commit()?;
+                self.conn.finish_autocommit()?;
             }
         } else {
-            self.last_rowcount = self.conn._execute_statement(
+            if self.explicit_trans.is_none() && !self.autocommit {
+                // DML sem autocommit na transacao padrao: trabalho pendente ate o commit explicito.
+                self.conn.mark_dirty();
+            }
+            self.last_affected = self.conn._execute_statement(
                 trans,
                 self.stmt_handle,
                 self.stmt_type,
                 self.params.as_slice(),
             )?;
             if should_autocommit(self.autocommit, self.explicit_trans) {
-                self.conn.commit()?;
+                self.conn.finish_autocommit()?;
             }
         }
 
@@ -312,8 +327,18 @@ impl Statement<'_> {
     /// Get the number of rows affected by the last execute/query operation.
     /// For SELECT statements, returns the number of rows fetched.
     /// For INSERT/UPDATE/DELETE, returns the number of affected rows.
+    ///
+    /// Se o servidor nao informou a contagem, devolve 0; quem precisa distinguir "nenhuma linha"
+    /// de "contagem desconhecida" usa [`Statement::affected_rows`].
     pub fn rowcount(&self) -> usize {
-        self.last_rowcount
+        self.last_affected.unwrap_or(0)
+    }
+
+    /// Linhas afetadas pela ultima execucao: `Some(n)` quando o servidor informou (INSERT/UPDATE/
+    /// DELETE: inseridas + alteradas + apagadas; consultas: linhas lidas), `None` quando a contagem
+    /// nao veio (ausente, malformada ou erro no pedido dela).
+    pub fn affected_rows(&self) -> Option<usize> {
+        self.last_affected
     }
 
     /// Get column metadata for all columns (DB-API 2.0 style description).
@@ -399,6 +424,11 @@ impl Statement<'_> {
 impl Drop for Statement<'_> {
     fn drop(&mut self) {
         self.conn._free_statement(self.stmt_handle, DSQL_DROP);
+        // Statement com autocommit descartado (inclusive sem ter sido executado): a transacao
+        // padrao que o prepare abriu nao fica aberta.
+        if should_autocommit(self.autocommit, self.explicit_trans) {
+            self.conn.release_default_if_clean();
+        }
     }
 }
 

@@ -160,6 +160,13 @@ impl ToSqlParam for Param {
         match self {
             Param::Text(s) if s.len() > MAX_TEXT_PARAM => too_long("texto"),
             Param::Decimal(d) if d.to_string().len() > MAX_TEXT_PARAM => too_long("decimal"),
+            // Hora local + nome do fuso nao identifica o instante no fim do horario de verao (a
+            // mesma hora local ocorre duas vezes): recusa em vez de gravar o instante errado.
+            Param::TimeStampTZ(dt) if !local_time_is_unique(dt) => {
+                Err(super::error::Error::ParamError(super::error::ParamError::new(
+                    "horario ambiguo no fuso (fim do horario de verao): informe em UTC",
+                )))
+            }
             _ => Ok(()),
         }
     }
@@ -281,6 +288,15 @@ impl ToSqlParam for Param {
     }
 }
 
+/// A hora local do instante, naquele fuso, corresponde a UM so instante (e e o proprio)?
+pub(crate) fn local_time_is_unique(dt: &chrono::DateTime<chrono_tz::Tz>) -> bool {
+    use chrono::TimeZone;
+    match dt.timezone().from_local_datetime(&dt.naive_local()) {
+        chrono::LocalResult::Single(only) => only == *dt,
+        _ => false,
+    }
+}
+
 /// Texto do instante local com o nome do fuso, no formato que o Firebird le (fracao em 1/10000 s).
 pub(crate) fn timestamp_tz_text(dt: &chrono::DateTime<chrono_tz::Tz>) -> String {
     use chrono::Timelike;
@@ -334,6 +350,23 @@ mod tests {
         assert!(matches!(error, super::super::error::Error::ParamError(_)));
         assert!(Param::Blob(vec![0; 100_000]).validate().is_ok());
         assert!(Param::Long(1).validate().is_ok());
+    }
+
+    #[test]
+    fn ambiguous_local_time_in_a_zone_is_refused_and_unambiguous_is_accepted() {
+        let tz: chrono_tz::Tz = "America/New_York".parse().unwrap();
+        // 2025-11-02 01:30 ocorre duas vezes em Nova York (volta do horario de verao)
+        let first = tz.with_ymd_and_hms(2025, 11, 2, 1, 30, 0).earliest().unwrap();
+        let second = tz.with_ymd_and_hms(2025, 11, 2, 1, 30, 0).latest().unwrap();
+        assert_ne!(first, second);
+        for dt in [first, second] {
+            let error = Param::TimeStampTZ(dt).validate().unwrap_err();
+            assert!(matches!(error, super::super::error::Error::ParamError(_)));
+        }
+        // fora da sobreposicao, ok; em UTC nunca e ambiguo
+        let fine = tz.with_ymd_and_hms(2025, 11, 2, 12, 0, 0).unwrap();
+        assert!(Param::TimeStampTZ(fine).validate().is_ok());
+        assert!(Param::TimeStampTZ(first.with_timezone(&chrono_tz::UTC)).validate().is_ok());
     }
 
     #[test]

@@ -286,6 +286,22 @@ fn parse_records(buf: &[u8]) -> Option<RecordCounts> {
     known.then_some(counts)
 }
 
+/// Campo da chave publica B do servidor: `[u16 tamanho][hexa]`. O tamanho anunciado tem de bater
+/// com o que veio (como no driver Go, `srpServerPublicKey`), caber no grupo (<= 256 digitos),
+/// ser so digitos hexadecimais (sem sinal) e 0 < B < N.
+fn parse_server_public(field: &[u8]) -> Option<BigInt> {
+    let head = field.get(..2)?;
+    let announced = u16::from_le_bytes([head[0], head[1]]) as usize;
+    let digits = &field[2..];
+    if announced == 0 || announced != digits.len() || announced > 256 {
+        return None;
+    }
+    if !digits.iter().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    utils::try_big_int_from_hex_string(digits).filter(srp::valid_server_public)
+}
+
 /// Tetos de comprimento lidos do fio (recusados antes de ler).
 const MAX_TEXT: usize = 65536;
 const MAX_RESPONSE_BUF: usize = 16 * 1024 * 1024;
@@ -638,11 +654,8 @@ impl WireProtocol {
             return Err(protocol_error("dados de autenticacao truncados"));
         }
         let servre_salt = &data[2..2 + ln];
-        let server_public = utils::try_big_int_from_hex_string(
-            utils::bytes_to_str(&data[4 + ln..]).as_bytes(),
-        )
-        .filter(srp::valid_server_public)
-        .ok_or_else(|| protocol_error("chave publica do servidor invalida"))?;
+        let server_public = parse_server_public(&data[2 + ln..])
+            .ok_or_else(|| protocol_error("chave publica do servidor invalida"))?;
         let (auth_data, session_key) = srp::get_client_proof(
             &username.to_uppercase(),
             password,
@@ -725,15 +738,15 @@ impl WireProtocol {
 
     /// INSERT/UPDATE/DELETE: execute e pedido da contagem de registros no MESMO envio (nenhuma
     /// ida e volta a mais). As duas respostas sao sempre consumidas (o fio fica alinhado mesmo
-    /// se o execute falhar) e o erro do execute prevalece; contagem que nao deu para obter e 0
-    /// (quem precisa de certeza confere a linha), a nao ser que o canal tenha falhado.
+    /// se o execute falhar) e o erro do execute prevalece; contagem que nao deu para obter e
+    /// `None` (desconhecida), a nao ser que o canal tenha falhado.
     pub fn execute_dml(
         &mut self,
         stmt_handle: i32,
         trans_handle: i32,
         params: &[(Vec<u8>, Vec<u8>, bool)],
         stmt_type: u32,
-    ) -> Result<usize, Error> {
+    ) -> Result<Option<usize>, Error> {
         let counts = matches!(
             stmt_type,
             ISC_INFO_SQL_STMT_INSERT | ISC_INFO_SQL_STMT_UPDATE | ISC_INFO_SQL_STMT_DELETE
@@ -741,7 +754,8 @@ impl WireProtocol {
         self.op_execute(stmt_handle, trans_handle, params)?;
         if !counts {
             self.op_response()?;
-            return Ok(0);
+            // DDL e afins nao alteram linhas: zero e a resposta certa, nao um palpite.
+            return Ok(Some(0));
         }
         self.op_info_sql(stmt_handle, &[ISC_INFO_SQL_RECORDS])?;
         let execute = self.op_response();
@@ -753,9 +767,10 @@ impl WireProtocol {
         let info = self.op_response();
         execute?;
         match info {
-            Ok((_, _, buf)) => Ok(parse_records(&buf).map_or(0, |c| c.dml() as usize)),
+            // Contagem ausente/malformada ou erro SQL no pedido dela: DESCONHECIDA (None), nunca 0.
+            Ok((_, _, buf)) => Ok(parse_records(&buf).map(|c| c.dml() as usize)),
             Err(e) if self.channel.is_failed() => Err(e),
-            Err(_) => Ok(0),
+            Err(_) => Ok(None),
         }
     }
 
@@ -1580,7 +1595,7 @@ impl WireProtocol {
         self.pack_u32(ln as u32);
         self.pack_u32(ln as u32);
         self.append_bytes(seg_data);
-        let pad_length: usize = (4 - ln) & 3;
+        let pad_length: usize = (4 - ln % 4) % 4;
         self.append_bytes(&vec![0; pad_length]);
         self.send_packets()?;
 
@@ -1596,7 +1611,7 @@ impl WireProtocol {
         self.pack_u32(ln as u32);
         self.pack_bytes(&utils::int16_to_bytes(ln as u16));
         self.pack_bytes(seg_data);
-        let pad_length: usize = (4 - (ln + 2)) & 3;
+        let pad_length: usize = (4 - (ln + 2) % 4) % 4;
         self.append_bytes(&vec![0; pad_length]);
         self.send_packets()?;
 
@@ -1789,13 +1804,27 @@ impl WireProtocol {
         debug_print!("op_sql_response()");
         let xsqlda_len = xsqlda.len();
         let mut row: Vec<CellValue> = Vec::with_capacity(xsqlda_len);
-        let mut opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
-        while opcode == OP_DUMMY {
-            opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
+        let mut opcode = self.next_opcode()?;
+        // Respostas lazy pendentes (fechar cursor/statement) chegam ANTES da linha, como no fetch.
+        while opcode == OP_RESPONSE && self.lazy_response_count > 0 {
+            self.lazy_response_count -= 1;
+            if let Err(e) = self.parse_op_response()
+                && (self.channel.is_failed() || !matches!(e, Error::FirebirdError(_)))
+            {
+                self.lazy_response_count = 0;
+                return Err(e);
+            }
+            opcode = self.next_opcode()?;
         }
         if opcode == OP_RESPONSE {
             self.parse_op_response()?; // error
+            // Resposta benigna no lugar da linha: o fluxo nao e o esperado.
+            self.channel.mark_failed();
             return Err(protocol_error("op_response sem erro no lugar da linha"));
+        }
+        if opcode != OP_SQL_RESPONSE {
+            self.channel.mark_failed();
+            return Err(protocol_error("opcode inesperado no lugar da linha"));
         }
 
         let count = utils::bytes_to_buint32(&self.recv_packets(4)?);
@@ -1836,38 +1865,38 @@ impl WireProtocol {
     }
 
     pub fn create_blob(&mut self, value: &[u8], trans_handle: i32) -> Result<Vec<u8>, Error> {
-        let buf = self.suspend_buffer();
-        let blob_handle: i32;
-        let blob_id: Vec<u8>;
-        self.op_create_blob2(trans_handle)?;
+        // O buffer de saida suspenso volta SEMPRE, inclusive em erro.
+        let saved = self.suspend_buffer();
+        let result = self.write_blob(value, trans_handle);
+        self.resume_buffer(&saved);
+        result
+    }
 
-        match self.op_response() {
-            Ok((h, id, _)) => {
-                blob_handle = h;
-                blob_id = id;
+    fn write_blob(&mut self, value: &[u8], trans_handle: i32) -> Result<Vec<u8>, Error> {
+        self.op_create_blob2(trans_handle)?;
+        let (blob_handle, blob_id, _) = self.op_response()?;
+        let mut sent = Ok(());
+        for chunk in value.chunks(BLOB_SEGMENT_SIZE) {
+            sent = self
+                .op_put_segment(blob_handle, chunk)
+                .and_then(|_| self.op_response().map(|_| ()));
+            if sent.is_err() {
+                break;
+            }
+        }
+        match sent {
+            Ok(()) => {
+                // Fechamento sincrono: o id so serve depois de o servidor fechar o BLOB.
+                self.op_close_blob(blob_handle)?;
+                self.op_response()?;
+                Ok(blob_id)
             }
             Err(e) => {
-                self.resume_buffer(&buf);
-                return Err(e);
+                // Erro no meio: o handle nao fica aberto no servidor ate o fim da transacao.
+                self.close_blob_best_effort(blob_handle);
+                Err(e)
             }
         }
-
-        let mut i: usize = 0;
-        while i < value.len() {
-            let mut end: usize = i + BLOB_SEGMENT_SIZE;
-            if end > value.len() {
-                end = value.len()
-            }
-            self.op_put_segment(blob_handle, &value[i..end])?;
-            self.op_response()?;
-            i += BLOB_SEGMENT_SIZE;
-        }
-
-        self.resume_buffer(&buf);
-        self.op_close_blob(blob_handle)?;
-        self.op_response()?;
-
-        Ok(blob_id)
     }
 
     /// Pre-process parameters to create blobs BEFORE building the execute packet.
@@ -2517,18 +2546,18 @@ pub(crate) mod fluxo_de_fio {
         let n = wp
             .execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_UPDATE)
             .unwrap();
-        assert_eq!(n, 1);
+        assert_eq!(n, Some(1));
         assert_eq!(wp.op_response().unwrap().0, 9);
         // INSERT de varias linhas
         let mut bytes = response(0, &[]);
         bytes.extend(response_buf(0, &records_buf(0, 0, 0, 3), &[]));
         let mut wp = wire(bytes, 3);
-        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_INSERT).unwrap(), 3);
+        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_INSERT).unwrap(), Some(3));
         // zero linhas (UPDATE que nao casou)
         let mut bytes = response(0, &[]);
         bytes.extend(response_buf(0, &records_buf(0, 0, 0, 0), &[]));
         let mut wp = wire(bytes, 3);
-        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_UPDATE).unwrap(), 0);
+        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_UPDATE).unwrap(), Some(0));
     }
 
     #[test]
@@ -2543,18 +2572,18 @@ pub(crate) mod fluxo_de_fio {
             Err(Error::FirebirdError(_))
         ));
         assert_eq!(wp.op_response().unwrap().0, 9);
-        // so o pedido de contagem falha: o DML valeu, a contagem fica 0 (nao e erro)
+        // so o pedido de contagem falha: o DML valeu, a contagem fica DESCONHECIDA (None), nunca 0
         let mut bytes = response(0, &[]);
         bytes.extend(response(0, &gds_error()));
         bytes.extend(response(9, &[]));
         let mut wp = wire(bytes, 3);
-        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_UPDATE).unwrap(), 0);
+        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_UPDATE).unwrap(), None);
         assert_eq!(wp.op_response().unwrap().0, 9);
         // statement que nao tem contagem (DDL): uma resposta so
         let mut bytes = response(0, &[]);
         bytes.extend(response(9, &[]));
         let mut wp = wire(bytes, 3);
-        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_DDL).unwrap(), 0);
+        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_DDL).unwrap(), Some(0));
         assert_eq!(wp.op_response().unwrap().0, 9);
     }
 
@@ -2644,6 +2673,120 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(response(0, &[]));
         let mut wp = wire(bytes, 3);
         assert!(wp.execute_singleton(1, 1, &[], &[], &[column]).unwrap().is_empty());
+    }
+
+
+    // ===================== rodada 3: contagem desconhecida, singleton lazy, B, create_blob =====================
+
+    #[test]
+    fn dml_with_missing_or_malformed_count_is_unknown_never_zero() {
+        for info in [
+            Vec::new(),
+            vec![ISC_INFO_SQL_RECORDS, 2, 0, 99, 0],
+            vec![ISC_INFO_SQL_STMT_TYPE, 0, 0],
+        ] {
+            let mut bytes = response(0, &[]);
+            bytes.extend(response_buf(0, &info, &[]));
+            let mut wp = wire(bytes, 3);
+            assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_UPDATE).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn singleton_drains_pending_lazy_responses_before_the_row() {
+        let mut column = XSQLVar::new();
+        column.sqltype = SQL_TYPE_SHORT;
+        column.sqllen = 2;
+        // duas limpezas lazy pendentes (uma com erro SQL), depois a linha e a resposta final
+        let mut bytes = response(0, &[]);
+        bytes.extend(response(0, &gds_error()));
+        bytes.extend(u32b(OP_SQL_RESPONSE));
+        bytes.extend(u32b(1));
+        bytes.extend([0u8; 4]);
+        bytes.extend(u32b(7));
+        bytes.extend(response(0, &[]));
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        wp.lazy_response_count = 2;
+        let row = wp.execute_singleton(1, 1, &[], &[], &[column]).unwrap();
+        assert!(matches!(row[0], CellValue::Short(7)));
+        assert_eq!(wp.lazy_response_count, 0);
+        assert_eq!(wp.op_response().unwrap().0, 9, "fio desalinhado");
+    }
+
+    #[test]
+    fn singleton_with_an_unexpected_opcode_or_a_benign_response_invalidates_the_channel() {
+        let mut column = XSQLVar::new();
+        column.sqltype = SQL_TYPE_SHORT;
+        // opcode que nao e linha nem resposta
+        let mut wp = wire(u32b(OP_FETCH_RESPONSE), 3);
+        assert!(wp.execute_singleton(1, 1, &[], &[], &[XSQLVar::new()]).is_err());
+        assert!(wp.channel_failed());
+        // resposta benigna no lugar da linha
+        let mut wp = wire(response(0, &[]), 3);
+        assert!(wp.execute_singleton(1, 1, &[], &[], &[column]).is_err());
+        assert!(wp.channel_failed());
+    }
+
+    #[test]
+    fn server_public_key_field_is_validated_like_the_go_driver() {
+        let field = |announced: u16, digits: &[u8]| {
+            let mut v = announced.to_le_bytes().to_vec();
+            v.extend_from_slice(digits);
+            v
+        };
+        assert_eq!(parse_server_public(&field(2, b"0f")), Some(BigInt::from(15u32)));
+        // tamanho anunciado diferente do recebido (curto ou longo), zero, ausente
+        assert!(parse_server_public(&field(3, b"0f")).is_none());
+        assert!(parse_server_public(&field(1, b"0f")).is_none());
+        assert!(parse_server_public(&field(0, b"")).is_none());
+        assert!(parse_server_public(&[]).is_none());
+        assert!(parse_server_public(&[2]).is_none());
+        // sinal e nao-hexa nao passam (o parser de BigInt aceitaria '+')
+        assert!(parse_server_public(&field(3, b"+0f")).is_none());
+        assert!(parse_server_public(&field(2, b"zz")).is_none());
+        assert!(parse_server_public(&field(2, b"0 ")).is_none());
+        // 0, maior que o grupo (mais de 256 digitos) e igual a N
+        assert!(parse_server_public(&field(1, b"0")).is_none());
+        let long = vec![b'1'; 257];
+        assert!(parse_server_public(&field(257, &long)).is_none());
+        let n = "E67D2E994B2F900C3F41F08F5BB2627ED0D49EE1FE767A52EFCD565CD6E768812C3E1E9CE8F0A8BEA6CB13CD29DDEBF7A96D4A93B55D488DF099A15C89DCB0640738EB2CBDD9A8F7BAB561AB1B0DC1C6CDABF303264A08D1BCA932D1F1EE428B619D970F342ABA9A65793B8B2F041AE5364350C16F735F56ECBCA87BD57B29E7";
+        assert!(parse_server_public(&field(n.len() as u16, n.as_bytes())).is_none());
+    }
+
+    #[test]
+    fn create_blob_restores_the_buffer_and_closes_the_handle_on_error() {
+        // create ok (handle 4); o put_segment responde erro SQL; o close de limpeza e respondido;
+        // por fim a resposta que prova o alinhamento.
+        let mut bytes = response(4, &[]);
+        bytes.extend(response(0, &gds_error()));
+        bytes.extend(response(0, &[]));
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        wp.write_buf = vec![1, 2, 3];
+        let result = wp.create_blob(&[7u8; 10], 1);
+        assert!(matches!(result, Err(Error::FirebirdError(_))));
+        assert_eq!(wp.write_buf, vec![1, 2, 3], "buffer suspenso restaurado");
+        assert_eq!(wp.op_response().unwrap().0, 9, "close_blob de limpeza nao consumido");
+    }
+
+    #[test]
+    fn create_blob_success_returns_the_id_after_closing_synchronously() {
+        let mut bytes = response(4, &[]);
+        bytes.extend(response(0, &[])); // put_segment
+        bytes.extend(response(0, &[])); // close
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        let id = wp.create_blob(&[7u8; 10], 1).unwrap();
+        assert_eq!(id.len(), 8);
+        assert_eq!(wp.op_response().unwrap().0, 9);
+        // BLOB vazio: nenhum put_segment
+        let mut bytes = response(4, &[]);
+        bytes.extend(response(0, &[])); // close
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        wp.create_blob(&[], 1).unwrap();
+        assert_eq!(wp.op_response().unwrap().0, 9);
     }
 
 }

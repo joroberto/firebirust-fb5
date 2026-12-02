@@ -515,39 +515,81 @@ impl WireProtocolAsync {
         blob_id: &Vec<u8>,
         trans_handle: i32,
     ) -> Result<Vec<u8>, Error> {
-        let buf = self.suspend_buffer();
+        // O buffer de saida suspenso volta SEMPRE, inclusive em erro.
+        let saved = self.suspend_buffer();
+        let result = self.read_blob(blob_id, trans_handle).await;
+        self.resume_buffer(&saved).await;
+        result
+    }
 
-        let mut blob: Vec<u8> = Vec::new();
+    async fn read_blob(&mut self, blob_id: &Vec<u8>, trans_handle: i32) -> Result<Vec<u8>, Error> {
         self.op_open_blob2(blob_id, trans_handle).await?;
         let (blob_handle, _, _) = self.op_response().await?;
+        match self.read_blob_segments(blob_handle).await {
+            Ok(blob) => {
+                self.op_close_blob(blob_handle).await?;
+                if (self.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
+                    self.lazy_response_count += 1;
+                } else {
+                    self.op_response().await?;
+                }
+                Ok(blob)
+            }
+            Err(e) => {
+                // Erro no meio: o handle nao fica aberto no servidor ate o fim da transacao.
+                self.close_blob_best_effort(blob_handle).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn read_blob_segments(&mut self, blob_handle: i32) -> Result<Vec<u8>, Error> {
+        let malformed =
+            || Error::ValueError(super::error::ValueError::new("segmento de BLOB truncado"));
+        let mut blob: Vec<u8> = Vec::new();
         let mut more_data: i32 = 1;
+        let mut empty_in_a_row = 0;
         while more_data != 2 {
             self.op_get_segment(blob_handle).await?;
-            let (more_data2, _, buf) = self.op_response().await?;
-            more_data = more_data2;
+            let (more, _, buf) = self.op_response().await?;
+            more_data = more;
+            let before = blob.len();
             let mut i: usize = 0;
             while i < buf.len() {
                 let ln = match buf.get(i..i + 2) {
                     Some(h) => utils::bytes_to_uint16(h) as usize,
-                    None => return Err(Error::ValueError(super::error::ValueError::new("segmento de BLOB truncado"))),
+                    None => return Err(malformed()),
                 };
                 let Some(segment) = buf.get(i + 2..i + 2 + ln) else {
-                    return Err(Error::ValueError(super::error::ValueError::new("segmento de BLOB truncado")));
+                    return Err(malformed());
                 };
-                blob.write(segment).await?;
+                blob.extend_from_slice(segment);
                 i += ln + 2;
             }
+            if blob.len() > (1usize << 30) {
+                return Err(Error::ValueError(super::error::ValueError::new("BLOB acima do limite")));
+            }
+            // Resposta sem dado e sem fim: servidor que nao progride nao prende o laco.
+            if blob.len() == before && more_data != 2 {
+                empty_in_a_row += 1;
+                if empty_in_a_row > 16 {
+                    return Err(Error::ValueError(super::error::ValueError::new("BLOB sem progresso")));
+                }
+            } else {
+                empty_in_a_row = 0;
+            }
         }
-
-        self.op_close_blob(blob_handle).await?;
-        if (self.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
-            self.lazy_response_count += 1;
-        } else {
-            self.op_response().await?;
-        }
-
-        self.resume_buffer(&buf).await;
         Ok(blob)
+    }
+
+    async fn close_blob_best_effort(&mut self, blob_handle: i32) {
+        if self.op_close_blob(blob_handle).await.is_ok() {
+            if (self.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
+                self.lazy_response_count += 1;
+            } else {
+                let _ = self.op_response().await;
+            }
+        }
     }
 
     pub async fn op_connect(
@@ -1093,7 +1135,7 @@ impl WireProtocolAsync {
         self.pack_u32(ln as u32).await;
         self.pack_u32(ln as u32).await;
         self.append_bytes(seg_data).await;
-        let pad_length: usize = (4 - ln) & 3;
+        let pad_length: usize = (4 - ln % 4) % 4;
         self.append_bytes(&vec![0; pad_length]).await;
         self.send_packets().await?;
 
@@ -1113,7 +1155,7 @@ impl WireProtocolAsync {
         self.pack_u32(ln as u32).await;
         self.pack_bytes(&utils::int16_to_bytes(ln as u16)).await;
         self.pack_bytes(seg_data).await;
-        let pad_length: usize = (4 - (ln + 2)) & 3;
+        let pad_length: usize = (4 - (ln + 2) % 4) % 4;
         self.append_bytes(&vec![0; pad_length]).await;
         self.send_packets().await?;
 
@@ -1195,38 +1237,37 @@ impl WireProtocolAsync {
     }
 
     pub async fn create_blob(&mut self, value: &[u8], trans_handle: i32) -> Result<Vec<u8>, Error> {
-        let buf = self.suspend_buffer();
-        let blob_handle: i32;
-        let blob_id: Vec<u8>;
-        self.op_create_blob2(trans_handle).await?;
+        // O buffer de saida suspenso volta SEMPRE, inclusive em erro.
+        let saved = self.suspend_buffer();
+        let result = self.write_blob(value, trans_handle).await;
+        self.resume_buffer(&saved).await;
+        result
+    }
 
-        match self.op_response().await {
-            Ok((h, id, _)) => {
-                blob_handle = h;
-                blob_id = id;
+    async fn write_blob(&mut self, value: &[u8], trans_handle: i32) -> Result<Vec<u8>, Error> {
+        self.op_create_blob2(trans_handle).await?;
+        let (blob_handle, blob_id, _) = self.op_response().await?;
+        let mut sent = Ok(());
+        for chunk in value.chunks(BLOB_SEGMENT_SIZE) {
+            sent = match self.op_put_segment(blob_handle, chunk).await {
+                Ok(()) => self.op_response().await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+        match sent {
+            Ok(()) => {
+                self.op_close_blob(blob_handle).await?;
+                self.op_response().await?;
+                Ok(blob_id)
             }
             Err(e) => {
-                self.resume_buffer(&buf).await;
-                return Err(e);
+                self.close_blob_best_effort(blob_handle).await;
+                Err(e)
             }
         }
-
-        let mut i: usize = 0;
-        while i < value.len() {
-            let mut end: usize = i + BLOB_SEGMENT_SIZE;
-            if end > value.len() {
-                end = value.len()
-            }
-            self.op_put_segment(blob_handle, &value[i..end]).await?;
-            self.op_response().await?;
-            i += BLOB_SEGMENT_SIZE;
-        }
-
-        self.resume_buffer(&buf).await;
-        self.op_close_blob(blob_handle).await?;
-        self.op_response().await?;
-
-        Ok(blob_id)
     }
 
     async fn params_to_blr(
@@ -1277,3 +1318,78 @@ impl Drop for WireProtocolAsync {
         let _ = task::block_on(self.op_response());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wireprotocol::fluxo_de_fio::response;
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    fn wire_async(bytes: Vec<u8>) -> WireProtocolAsync {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(&bytes);
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        });
+        let params = ConnParams {
+            host: "127.0.0.1".into(),
+            port,
+            username: "u".into(),
+            password: "p".into(),
+            db_name: "db".into(),
+        };
+        let mut options = HashMap::new();
+        options.insert("timezone".to_owned(), String::new());
+        task::block_on(WireProtocolAsync::new(&params, &options)).unwrap()
+    }
+
+    fn gds_error() -> Vec<u8> {
+        let mut v = 1u32.to_be_bytes().to_vec();
+        v.extend(335544321u32.to_be_bytes());
+        v
+    }
+
+    /// BLOB com erro no meio: o handle e fechado, o buffer suspenso volta e o fio fica alinhado.
+    #[test]
+    fn async_blob_error_closes_the_handle_and_restores_the_buffer() {
+        let mut bytes = response(3, &[]);
+        bytes.extend(response(0, &gds_error()));
+        bytes.extend(response(0, &[])); // close de limpeza
+        bytes.extend(response(9, &[]));
+        let mut wp = wire_async(bytes);
+        wp.write_buf = vec![1, 2, 3];
+        let result = task::block_on(wp.get_blob_segments(&vec![0u8; 8], 1));
+        assert!(matches!(result, Err(Error::FirebirdError(_))));
+        assert_eq!(wp.write_buf, vec![1, 2, 3]);
+        assert_eq!(task::block_on(wp.op_response()).unwrap().0, 9);
+    }
+
+    #[test]
+    fn async_blob_without_progress_is_an_error_not_an_endless_loop() {
+        let mut bytes = response(3, &[]);
+        for _ in 0..40 {
+            bytes.extend(response(0, &[]));
+        }
+        let mut wp = wire_async(bytes);
+        let result = task::block_on(wp.get_blob_segments(&vec![0u8; 8], 1));
+        assert!(matches!(result, Err(Error::ValueError(ref e)) if e.message.contains("progresso")));
+    }
+
+    #[test]
+    fn async_create_blob_error_restores_the_buffer_and_closes_the_handle() {
+        let mut bytes = response(4, &[]);
+        bytes.extend(response(0, &gds_error()));
+        bytes.extend(response(0, &[]));
+        bytes.extend(response(9, &[]));
+        let mut wp = wire_async(bytes);
+        wp.write_buf = vec![1, 2, 3];
+        assert!(task::block_on(wp.create_blob(&[7u8; 10], 1)).is_err());
+        assert_eq!(wp.write_buf, vec![1, 2, 3]);
+        assert_eq!(task::block_on(wp.op_response()).unwrap().0, 9);
+    }
+}
+

@@ -463,6 +463,9 @@ impl PoolGuard {
 impl Drop for PoolGuard {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
+            // O que sobrou na transacao padrao (statement que falhou, prepare sem commit) e
+            // abandonado: nem prende o OAT ocioso nem vaza trabalho para o proximo tomador.
+            conn.reset_default_for_pool();
             self.pool.return_connection(conn, self.created_at, self.version);
         }
     }
@@ -612,5 +615,24 @@ mod tests_behavior {
         // 1,4 s desde a abertura: vencida, abre outra
         drop(pool.get().unwrap());
         assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn default_transaction_left_open_is_rolled_back_when_the_connection_returns() {
+        use crate::wireprotocol::fluxo_de_fio::response;
+        let connector: Connector = Arc::new(|_| {
+            // so a resposta do rollback e a sentinela
+            let mut bytes = response(0, &[]);
+            bytes.extend(response(9, &[]));
+            Ok(connection(bytes))
+        });
+        let pool = ConnectionPool::with_connector("x", PoolOptions::new().max_size(1), connector).unwrap();
+        let guard = pool.get().unwrap();
+        guard.test_set_default(11); // statement que falhou/prepare sem commit deixou aberta
+        drop(guard);
+        assert_eq!(pool.available_count(), 1);
+        let again = pool.get().unwrap();
+        assert_eq!(again.test_default_handle(), -1);
+        assert_eq!(again.test_next_response_handle(), 9, "rollback nao foi enviado ao devolver");
     }
 }
