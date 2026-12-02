@@ -339,7 +339,8 @@ impl WireProtocolAsync {
             &server_public,
             &client_secret,
             &self.accept_plugin_name,
-        );
+        )
+        .map_err(|m| Error::FirebirdError(crate::error::FirebirdError::new(m, 0)))?;
 
         let (encrypt_plugin, nonce) = if opcode == OP_COND_ACCEPT {
             self.op_cont_auth(&auth_data).await?;

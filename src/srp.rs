@@ -138,17 +138,24 @@ pub fn get_client_session(
     key_public_a: &BigInt,
     key_public_b: &BigInt,
     key_private_a: &BigInt,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, &'static str> {
     let (prime, g, k) = get_prime();
     let u = get_scramble(key_public_a, key_public_b);
     let x = get_user_hash(salt, user, password);
     let gx = g.modpow(&x, &prime);
     let kgx = (&k * &gx) % &prime;
     let diff = (key_public_b - kgx) % &prime;
+    // B == k*g^x (mod N) daria segredo de sessao zero: servidor invalido ou hostil, nao panic.
+    if diff.sign() == num_bigint::Sign::NoSign {
+        return Err("chave publica do servidor invalida (B igual a k*g^x)");
+    }
     let ux = (u * x) % &prime;
     let aux = (key_private_a + ux) % &prime;
     let session_secret = diff.modpow(&aux, &prime);
-    utils::big_int_to_sha1(&session_secret)
+    if session_secret.sign() != num_bigint::Sign::Plus {
+        return Err("segredo de sessao SRP invalido");
+    }
+    Ok(utils::big_int_to_sha1(&session_secret))
 }
 
 pub fn get_server_session(
@@ -176,7 +183,7 @@ pub fn get_client_proof(
     key_public_b: &BigInt,
     key_private_a: &BigInt,
     plugin_name: &str,
-) -> (Vec<u8>, Vec<u8>) {
+) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
     // M = H(H(N) xor H(g), H(I), s, A, B, K)
 
     let (prime, g, _) = get_prime();
@@ -187,7 +194,7 @@ pub fn get_client_proof(
         key_public_a,
         key_public_b,
         key_private_a,
-    );
+    )?;
     let n1 = utils::bytes_to_big_int(&utils::big_int_to_sha1(&prime));
     let n2 = utils::bytes_to_big_int(&utils::big_int_to_sha1(&g));
     let n3 = n1.modpow(&n2, &prime);
@@ -214,10 +221,10 @@ pub fn get_client_proof(
         hasher.update(&key_k);
         key_m = hasher.finalize().to_vec();
     } else {
-        panic!("srp protocol error");
+        return Err("plugin de autenticacao SRP desconhecido");
     }
 
-    (key_m, key_k) // M, K
+    Ok((key_m, key_k)) // M, K
 }
 
 pub fn get_srp_client_public_bytes(client_public: &BigInt) -> Vec<u8> {
@@ -274,7 +281,8 @@ fn test_srp() {
         &key_public_b,
         &key_private_a,
         "Srp",
-    );
+    )
+    .unwrap();
     assert_eq!(&server_key, &client_key);
 
     let (_, client_key) = get_client_proof(
@@ -285,7 +293,8 @@ fn test_srp() {
         &key_public_b,
         &key_private_a,
         "Srp256",
-    );
+    )
+    .unwrap();
     assert_eq!(&server_key, &client_key);
 }
 
@@ -325,8 +334,31 @@ fn test_client_session_with_b_below_kgx_and_odd_exponent() {
         &key_public_a,
         &key_public_b,
         &key_private_a,
-    );
+    )
+    .unwrap();
     assert_eq!(key, expected);
+}
+
+/// Servidor que manda B == k*g^x (mod N), dentro de (0, N): a diferenca e zero e o segredo de
+/// sessao tambem; deve ser recusa de autenticacao, nunca panic. Plugin desconhecido idem.
+#[test]
+fn test_server_public_equal_to_kgx_and_unknown_plugin_are_errors_not_panics() {
+    let (prime, g, k) = get_prime();
+    let (user, password) = ("SYSDBA", "masterkey");
+    let salt = [7u8; 32];
+    let x = get_user_hash(&salt, user, password);
+    let kgx = (&k * g.modpow(&x, &prime)) % &prime;
+    assert!(valid_server_public(&kgx));
+    let (a_pub, a_priv) = get_client_seed();
+    assert!(get_client_session(user, password, &salt, &a_pub, &kgx, &a_priv).is_err());
+    for plugin in ["Srp", "Srp256"] {
+        assert!(get_client_proof(user, password, &salt, &a_pub, &kgx, &a_priv, plugin).is_err());
+    }
+    let (b_pub, _) = get_server_seed(&get_verifier(user, password, &salt.to_vec()));
+    assert!(get_client_proof(user, password, &salt, &a_pub, &b_pub, &a_priv, "Outro").is_err());
+    // zero e negativo nao derrubam a conversao
+    assert_eq!(utils::big_int_to_bytes(&BigInt::from(0u32)), vec![0u8]);
+    let _ = utils::big_int_to_bytes(&BigInt::from(-5i32));
 }
 
 /// Cliente e servidor chegam ao mesmo segredo em muitas rodadas aleatorias (o
@@ -347,7 +379,8 @@ fn test_srp_many_random_rounds() {
             &b_pub,
             &a_priv,
             "Srp256",
-        );
+        )
+        .unwrap();
         assert_eq!(server, client);
     }
 }

@@ -340,8 +340,9 @@ pub fn wipe_string(s: &mut String) {
     s.clear();
 }
 
+/// Bytes de grandeza (big-endian, sem sinal) do inteiro; zero vira `[0]`. Nunca panic: quem
+/// precisa de valor positivo valida antes (a sessao SRP recusa zero com erro).
 pub fn big_int_to_bytes(i: &BigInt) -> Vec<u8> {
-    assert_eq!(i.sign(), Sign::Plus);
     let (_, v) = i.to_bytes_be();
     v
 }
