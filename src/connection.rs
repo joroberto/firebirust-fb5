@@ -772,4 +772,91 @@ pub(crate) mod tests_tx {
         assert_eq!(stmt.rowcount(), 0);
     }
 
+
+    /// Describe com uma coluna SMALLINT e o tipo de statement dado (procedure/RETURNING = 8,
+    /// SELECT = 1, SELECT FOR UPDATE = 12).
+    fn describe_with_column(stmt_type: u32) -> Vec<u8> {
+        let item = |tag: u8, value: u32| {
+            let mut v = vec![tag, 4, 0];
+            v.extend(value.to_le_bytes());
+            v
+        };
+        let mut buf = item(ISC_INFO_SQL_STMT_TYPE, stmt_type);
+        buf.push(ISC_INFO_SQL_SELECT);
+        buf.push(ISC_INFO_SQL_DESCRIBE_VARS);
+        buf.extend(4u16.to_le_bytes());
+        buf.extend(1u32.to_le_bytes());
+        buf.extend(item(ISC_INFO_SQL_SQLDA_SEQ, 1));
+        buf.extend(item(ISC_INFO_SQL_TYPE, 501)); // SMALLINT que aceita NULL
+        buf.extend(item(ISC_INFO_SQL_LENGTH, 2));
+        buf.push(ISC_INFO_SQL_DESCRIBE_END);
+        buf.push(ISC_INFO_END);
+        buf
+    }
+
+    fn sql_response_row(value: u32) -> Vec<u8> {
+        let mut v = 78u32.to_be_bytes().to_vec(); // op_sql_response
+        v.extend(1u32.to_be_bytes());
+        v.extend([0u8; 4]); // bitmap de NULL
+        v.extend(value.to_be_bytes());
+        v
+    }
+
+    #[test]
+    fn a_write_that_returns_a_row_is_pending_work_and_survives_unrelated_cleanup() {
+        // procedure que grava e devolve uma linha, via prepare_no_autocommit, executada e descartada;
+        // depois um statement comum e preparado e descartado sem executar; o commit tem de confirmar.
+        let mut bytes = response(11, &[]); // begin
+        bytes.extend(response(5, &[])); // alloc
+        bytes.extend(response_buf(0, &describe_with_column(ISC_INFO_SQL_STMT_EXEC_PROCEDURE), &[]));
+        bytes.extend(sql_response_row(7)); // execute2: linha
+        bytes.extend(response(0, &[])); //            e a resposta final
+        bytes.extend(response(0, &[])); // free_statement (Drop da procedure)
+        bytes.extend(response(5, &[])); // alloc do statement comum
+        bytes.extend(response_buf(0, &describe_of(ISC_INFO_SQL_STMT_INSERT), &[]));
+        bytes.extend(response(0, &[])); // free_statement (Drop do comum)
+        bytes.extend(response(0, &[])); // commit explicito
+        bytes.extend(response(9, &[])); // sentinela
+        let mut conn = connection(bytes);
+        {
+            let mut procedure = conn.prepare_no_autocommit("EXECUTE PROCEDURE P").unwrap();
+            let rows = procedure.query(()).unwrap();
+            assert_eq!(rows.count(), 1);
+        }
+        assert!(conn.dirty.get(), "gravacao que devolve linha nao marcou trabalho pendente");
+        drop(conn.prepare("INSERT INTO T VALUES (1)").unwrap());
+        assert_eq!(conn.test_default_handle(), 11, "o descarte desfez a gravacao pendente");
+        conn.commit().unwrap();
+        assert_eq!(conn.test_default_handle(), -1);
+        assert_eq!(conn.wp.borrow_mut().op_response().unwrap().0, 9, "o commit nao foi enviado");
+    }
+
+    #[test]
+    fn select_for_update_and_returning_cursors_are_pending_work_but_a_pure_select_is_not() {
+        let fetch_end = || {
+            let mut v = 66u32.to_be_bytes().to_vec(); // op_fetch_response
+            v.extend(100u32.to_be_bytes()); // fim do cursor
+            v.extend(0u32.to_be_bytes());
+            v
+        };
+        for (stmt_type, dirty) in [
+            (ISC_INFO_SQL_STMT_SELECT, false),
+            (ISC_INFO_SQL_STMT_SELECT_FOR_UPD, true),
+        ] {
+            let mut bytes = response(11, &[]);
+            bytes.extend(response(5, &[]));
+            bytes.extend(response_buf(0, &describe_with_column(stmt_type), &[]));
+            bytes.extend(response(0, &[])); // execute
+            bytes.extend(fetch_end());
+            bytes.extend(response(0, &[])); // free_statement DSQL_CLOSE
+            bytes.extend(response(0, &[])); // free_statement do Drop
+            let mut conn = connection(bytes);
+            {
+                let mut stmt = conn.prepare_no_autocommit("SELECT A FROM T").unwrap();
+                assert_eq!(stmt.query(()).unwrap().count(), 0);
+            }
+            assert_eq!(conn.dirty.get(), dirty, "stmt_type {stmt_type}");
+        }
+    }
+
 }

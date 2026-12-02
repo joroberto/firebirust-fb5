@@ -93,6 +93,11 @@ pub(crate) fn opens_cursor(stmt_type: u32) -> bool {
     stmt_type == ISC_INFO_SQL_STMT_SELECT || stmt_type == ISC_INFO_SQL_STMT_SELECT_FOR_UPD
 }
 
+/// SELECT puro: so le, sem travar linhas. O resto (inclusive FOR UPDATE) conta como trabalho pendente.
+pub(crate) fn is_pure_select(stmt_type: u32) -> bool {
+    stmt_type == ISC_INFO_SQL_STMT_SELECT
+}
+
 /// EXECUTE PROCEDURE com colunas de saida (inclui DML ... RETURNING): resposta de uma linha.
 pub(crate) fn returns_singleton(stmt_type: u32, output_columns: usize) -> bool {
     stmt_type == ISC_INFO_SQL_STMT_EXEC_PROCEDURE && output_columns > 0
@@ -235,6 +240,12 @@ impl Statement<'_> {
         params.__bind_in(self)?;
         let mut rows: VecDeque<Vec<CellValue>> = VecDeque::new();
         let trans = self.trans()?;
+        // Tudo que nao e SELECT puro pode gravar ou travar linhas (DML, DDL, procedure, FOR UPDATE,
+        // RETURNING, inclusive os que devolvem linhas): sem autocommit na transacao padrao e
+        // trabalho pendente ate o commit explicito, e a limpeza automatica nao o desfaz.
+        if self.explicit_trans.is_none() && !self.autocommit && !is_pure_select(self.stmt_type) {
+            self.conn.mark_dirty();
+        }
 
         if opens_cursor(self.stmt_type) {
             // Pipeline execute+fetch: sends both ops before reading responses
@@ -285,10 +296,6 @@ impl Statement<'_> {
                 self.conn.finish_autocommit()?;
             }
         } else {
-            if self.explicit_trans.is_none() && !self.autocommit {
-                // DML sem autocommit na transacao padrao: trabalho pendente ate o commit explicito.
-                self.conn.mark_dirty();
-            }
             self.last_affected = self.conn._execute_statement(
                 trans,
                 self.stmt_handle,
@@ -510,6 +517,22 @@ mod tests_cursor {
         assert!(returns_singleton(ISC_INFO_SQL_STMT_EXEC_PROCEDURE, 2));
         assert!(!returns_singleton(ISC_INFO_SQL_STMT_EXEC_PROCEDURE, 0));
         assert!(!returns_singleton(ISC_INFO_SQL_STMT_UPDATE, 2));
+    }
+
+    #[test]
+    fn only_a_plain_select_is_not_pending_work() {
+        assert!(is_pure_select(ISC_INFO_SQL_STMT_SELECT));
+        for t in [
+            ISC_INFO_SQL_STMT_SELECT_FOR_UPD,
+            ISC_INFO_SQL_STMT_EXEC_PROCEDURE,
+            ISC_INFO_SQL_STMT_INSERT,
+            ISC_INFO_SQL_STMT_UPDATE,
+            ISC_INFO_SQL_STMT_DELETE,
+            ISC_INFO_SQL_STMT_DDL,
+            0,
+        ] {
+            assert!(!is_pure_select(t), "{t}");
+        }
     }
 
     #[test]

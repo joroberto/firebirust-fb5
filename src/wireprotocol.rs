@@ -249,9 +249,24 @@ struct RecordCounts {
     insert: u32,
     update: u32,
     delete: u32,
+    has_insert: bool,
+    has_update: bool,
+    has_delete: bool,
 }
 
 impl RecordCounts {
+    /// Contador do tipo do statement (INSERT/UPDATE/DELETE); `None` se o servidor NAO mandou esse
+    /// contador (um buffer so com o de SELECT, por exemplo, nao vale para um DML) ou se o tipo
+    /// nao e DML.
+    fn for_statement(&self, stmt_type: u32) -> Option<u32> {
+        match stmt_type {
+            ISC_INFO_SQL_STMT_INSERT => self.has_insert.then_some(self.insert),
+            ISC_INFO_SQL_STMT_UPDATE => self.has_update.then_some(self.update),
+            ISC_INFO_SQL_STMT_DELETE => self.has_delete.then_some(self.delete),
+            _ => None,
+        }
+    }
+
     fn dml(&self) -> u32 {
         self.insert.saturating_add(self.update).saturating_add(self.delete)
     }
@@ -276,9 +291,18 @@ fn parse_records(buf: &[u8]) -> Option<RecordCounts> {
         let value = info_uint(items.item()?)?;
         match id as u32 {
             ISC_INFO_REQ_SELECT_COUNT => counts.select = value,
-            ISC_INFO_REQ_INSERT_COUNT => counts.insert = value,
-            ISC_INFO_REQ_UPDATE_COUNT => counts.update = value,
-            ISC_INFO_REQ_DELETE_COUNT => counts.delete = value,
+            ISC_INFO_REQ_INSERT_COUNT => {
+                counts.insert = value;
+                counts.has_insert = true;
+            }
+            ISC_INFO_REQ_UPDATE_COUNT => {
+                counts.update = value;
+                counts.has_update = true;
+            }
+            ISC_INFO_REQ_DELETE_COUNT => {
+                counts.delete = value;
+                counts.has_delete = true;
+            }
             _ => continue,
         }
         known = true;
@@ -725,13 +749,13 @@ impl WireProtocol {
     }
 
     /// Contagem de registros do statement (`isc_info_sql_records`), pelo buffer (3o item do
-    /// op_response; o 2o e o oid). SELECT: linhas lidas; DML: inseridas + alteradas + apagadas.
+    /// op_response; o 2o e o oid). SELECT: linhas lidas; DML: o contador do tipo do statement (0 se ausente).
     pub fn rowcount(&mut self, stmt_handle: i32, stmt_type: u32) -> Result<usize, Error> {
         self.op_info_sql(stmt_handle, &[ISC_INFO_SQL_RECORDS])?;
         let (_, _, buf) = self.op_response()?;
         Ok(match parse_records(&buf) {
             Some(c) if stmt_type == ISC_INFO_SQL_STMT_SELECT => c.select as usize,
-            Some(c) => c.dml() as usize,
+            Some(c) => c.for_statement(stmt_type).unwrap_or(0) as usize,
             None => 0,
         })
     }
@@ -768,7 +792,10 @@ impl WireProtocol {
         execute?;
         match info {
             // Contagem ausente/malformada ou erro SQL no pedido dela: DESCONHECIDA (None), nunca 0.
-            Ok((_, _, buf)) => Ok(parse_records(&buf).map(|c| c.dml() as usize)),
+            // Exige o contador do TIPO do statement: sem ele a contagem e desconhecida.
+            Ok((_, _, buf)) => Ok(parse_records(&buf)
+                .and_then(|c| c.for_statement(stmt_type))
+                .map(|n| n as usize)),
             Err(e) if self.channel.is_failed() => Err(e),
             Err(_) => Ok(None),
         }
@@ -2593,7 +2620,8 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(response_buf(0, &records_buf(2, 3, 0, 4), &[]));
         let mut wp = wire(bytes, 3);
         assert_eq!(wp.rowcount(1, ISC_INFO_SQL_STMT_SELECT).unwrap(), 42);
-        assert_eq!(wp.rowcount(1, ISC_INFO_SQL_STMT_UPDATE).unwrap(), 9);
+        // DML: so o contador do proprio tipo (update=2), nao a soma dos tres
+        assert_eq!(wp.rowcount(1, ISC_INFO_SQL_STMT_UPDATE).unwrap(), 2);
     }
 
     #[test]
@@ -2677,6 +2705,39 @@ pub(crate) mod fluxo_de_fio {
 
 
     // ===================== rodada 3: contagem desconhecida, singleton lazy, B, create_blob =====================
+
+    #[test]
+    fn dml_needs_the_counter_of_its_own_statement_type() {
+        // resposta so com o contador de SELECT (sem INSERT/UPDATE/DELETE): contagem desconhecida
+        let mut select_only = vec![ISC_INFO_SQL_RECORDS, 9, 0, 13, 4, 0, 5, 0, 0, 0];
+        select_only.extend([ISC_INFO_END, ISC_INFO_END]);
+        for stmt_type in [
+            ISC_INFO_SQL_STMT_INSERT,
+            ISC_INFO_SQL_STMT_UPDATE,
+            ISC_INFO_SQL_STMT_DELETE,
+        ] {
+            let mut bytes = response(0, &[]);
+            bytes.extend(response_buf(0, &select_only, &[]));
+            let mut wp = wire(bytes, 3);
+            assert_eq!(wp.execute_dml(1, 1, &[], stmt_type).unwrap(), None, "{stmt_type}");
+        }
+        // so o contador de outro tipo (ex.: update num INSERT): tambem desconhecida
+        let mut update_only = vec![ISC_INFO_SQL_RECORDS, 9, 0, 15, 4, 0, 3, 0, 0, 0];
+        update_only.extend([ISC_INFO_END, ISC_INFO_END]);
+        let mut bytes = response(0, &[]);
+        bytes.extend(response_buf(0, &update_only, &[]));
+        let mut wp = wire(bytes, 3);
+        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_INSERT).unwrap(), None);
+        let mut bytes = response(0, &[]);
+        bytes.extend(response_buf(0, &update_only, &[]));
+        let mut wp = wire(bytes, 3);
+        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_UPDATE).unwrap(), Some(3));
+        // o contador do proprio tipo, mesmo zero, vale
+        let mut bytes = response(0, &[]);
+        bytes.extend(response_buf(0, &records_buf(0, 0, 0, 0), &[]));
+        let mut wp = wire(bytes, 3);
+        assert_eq!(wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_DELETE).unwrap(), Some(0));
+    }
 
     #[test]
     fn dml_with_missing_or_malformed_count_is_unknown_never_zero() {
