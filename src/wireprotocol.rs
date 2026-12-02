@@ -1754,33 +1754,33 @@ impl WireProtocol {
     }
 
     pub fn op_response(&mut self) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
-        self.op_response_with(false)
+        self.op_response_with()
     }
 
-    /// Resposta de commit/rollback: um erro numa limpeza lazy pendente (fechar cursor, soltar
-    /// statement) NAO faz o fim da transacao parecer ter falhado; vale a resposta dele.
+    /// Resposta de commit/rollback (mesma regra de `op_response`: o erro de uma limpeza lazy
+    /// pendente nunca faz a operacao atual parecer ter falhado; vale a resposta dela).
     pub fn op_response_end(&mut self) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
-        self.op_response_with(true)
+        self.op_response_with()
     }
 
-    fn op_response_with(
-        &mut self,
-        lazy_errors_do_not_fail: bool,
-    ) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
+    /// Le a resposta da operacao atual. Respostas de limpezas lazy pendentes (fechar cursor,
+    /// soltar statement, fechar blob) vem antes no fio e sao consumidas; um erro SQL delas e
+    /// descartado: a operacao atual JA executou no servidor (um DML, um begin) e o seu resultado
+    /// vale, senao o chamador veria falha de uma gravacao que aconteceu ou perderia o handle de
+    /// uma transacao que abriu.
+    fn op_response_with(&mut self) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
         debug_print!("op_response()");
         let mut opcode = self.next_opcode()?;
-        let mut lazy_error: Option<Error> = None;
         while opcode == OP_RESPONSE && self.lazy_response_count > 0 {
             self.lazy_response_count -= 1;
             if let Err(e) = self.parse_op_response() {
                 // Quadro completo de erro SQL: o fluxo segue alinhado e a resposta propria
-                // desta operacao ainda esta no fio; guarda o primeiro e continua. Falha de
+                // desta operacao ainda esta no fio; o erro da limpeza e descartado. Falha de
                 // I/O ou de protocolo para tudo.
                 if self.channel.is_failed() || !matches!(e, Error::FirebirdError(_)) {
                     self.lazy_response_count = 0;
                     return Err(e);
                 }
-                lazy_error.get_or_insert(e);
             }
             opcode = self.next_opcode()?;
         }
@@ -1792,18 +1792,7 @@ impl WireProtocol {
                 0,
             )));
         }
-        let own = self.parse_op_response();
-        match (own, lazy_error) {
-            (Ok(v), None) => Ok(v),
-            (Ok(v), Some(e)) => {
-                if lazy_errors_do_not_fail {
-                    Ok(v)
-                } else {
-                    Err(e)
-                }
-            }
-            (Err(e), _) => Err(e),
-        }
+        self.parse_op_response()
     }
 
     /// Inutiliza o canal (quem detecta uma falha que o fio nao viu, ou testes).
@@ -2144,11 +2133,38 @@ pub(crate) mod fluxo_de_fio {
         assert_eq!(wp.op_response_end().unwrap().0, 42);
         assert_eq!(wp.lazy_response_count, 0);
         assert_eq!(wp.op_response().unwrap().0, 43, "fluxo alinhado");
-        // Operacao comum: o erro lazy aparece, mas a resposta propria foi consumida.
+        // Operacao comum: o erro da limpeza tambem nao a derruba (o DML ja executou no servidor).
         let mut wp = wire(build(), 3);
         wp.lazy_response_count = 2;
-        assert!(matches!(wp.op_response(), Err(Error::FirebirdError(_))));
+        assert_eq!(wp.op_response().unwrap().0, 42);
         assert_eq!(wp.op_response().unwrap().0, 43, "fluxo alinhado");
+    }
+
+    #[test]
+    fn a_lazy_cleanup_error_never_fails_the_dml_the_fetch_or_the_begin_that_followed_it() {
+        // DML: o erro da limpeza pendente nao vira falha de uma gravacao que aconteceu
+        let mut bytes = response(0, &gds_error());
+        bytes.extend(response(0, &[])); // execute
+        bytes.extend(response_buf(0, &records_buf(0, 0, 0, 3), &[])); // contagem
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        wp.lazy_response_count = 1;
+        let n = wp.execute_dml(1, 1, &[], ISC_INFO_SQL_STMT_INSERT).unwrap();
+        assert_eq!(n, Some(3));
+        assert_eq!(wp.op_response().unwrap().0, 9, "fio desalinhado");
+        // execute + fetch: o SELECT teve sucesso e a linha de fim do cursor e lida, sem invalidar
+        let mut bytes = response(0, &gds_error());
+        bytes.extend(response(0, &[])); // execute
+        bytes.extend(u32b(OP_FETCH_RESPONSE));
+        bytes.extend(u32b(100)); // fim do cursor
+        bytes.extend(u32b(0));
+        bytes.extend(response(9, &[]));
+        let mut wp = wire(bytes, 3);
+        wp.lazy_response_count = 1;
+        let (rows, more) = wp.execute_and_fetch(1, 1, &[], &vec![], &[]).unwrap();
+        assert!(rows.is_empty() && !more);
+        assert!(!wp.channel_failed());
+        assert_eq!(wp.op_response().unwrap().0, 9, "fio desalinhado");
     }
 
     #[test]

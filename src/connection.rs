@@ -306,8 +306,20 @@ impl Connection {
         wp.op_prepare_statement(stmt_handle, trans_handle, query)?;
         if (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND && wp.lazy_response_count > 0 {
             wp.lazy_response_count -= 1;
-            let (h, _, _) = wp.op_response()?;
-            stmt_handle = h;
+            match wp.op_response() {
+                Ok((h, _, _)) => stmt_handle = h,
+                Err(e) => {
+                    // O allocate falhou com erro SQL: a resposta do prepare, ja pedido (com handle
+                    // -1), ainda vem atras. Consome-a (prazo curto) para nao ficar orfa e
+                    // desalinhar o proximo comando; se nao vier, o canal e inutilizado.
+                    if !wp.channel_failed() && matches!(e, Error::FirebirdError(_)) {
+                        wp.begin_cleanup();
+                        let _ = wp.op_response();
+                        wp.end_cleanup();
+                    }
+                    return Err(e);
+                }
+            }
         }
         let (_, _, buf) = wp.op_response()?;
         let (stmt_type, xsqlda) = wp.parse_xsqlda(&buf, stmt_handle)?;
@@ -876,6 +888,31 @@ pub(crate) mod tests_tx {
         }
         assert!(!conn.dirty.get());
         assert_eq!(conn.test_default_handle(), -1, "autocommit encerra a transacao padrao");
+    }
+
+    #[test]
+    fn a_failed_lazy_allocate_consumes_the_orphan_prepare_response() {
+        let mut bytes = response(11, &[]); // begin
+        bytes.extend(response(0, &gds_error())); // allocate: erro SQL
+        bytes.extend(response(0, &gds_error())); // prepare orfao (handle -1)
+        bytes.extend(response(7, &[])); // rollback da limpeza automatica do prepare que falhou
+        bytes.extend(response(9, &[])); // sentinela: a proxima resposta do fio
+        let mut conn = connection(bytes);
+        conn.wp.borrow_mut().accept_type = PTYPE_LAZY_SEND;
+        assert!(conn.prepare("SELECT 1 FROM T").is_err());
+        let mut wp = conn.wp.borrow_mut();
+        assert!(!wp.channel_failed());
+        assert_eq!(wp.op_response().unwrap().0, 9, "resposta orfa do prepare ficou no fio");
+    }
+
+    #[test]
+    fn a_lazy_cleanup_error_does_not_lose_the_transaction_handle() {
+        let mut bytes = response(0, &gds_error()); // limpeza lazy pendente com erro
+        bytes.extend(response(11, &[])); // begin
+        let conn = connection(bytes);
+        conn.wp.borrow_mut().lazy_response_count = 1;
+        assert_eq!(conn.default_trans().unwrap(), 11);
+        assert_eq!(conn.test_default_handle(), 11);
     }
 
 }
