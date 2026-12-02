@@ -45,12 +45,14 @@ impl ConnParams {
             return Err(UrlError::BadUrl);
         }
 
-        let host = url.host().unwrap().to_string();
+        // URL sem host ("firebird:///db") e erro de URL, nao panic.
+        let host = url.host().ok_or(UrlError::BadUrl)?.to_string();
         let port = url.port().unwrap_or(3050);
         let username = percent_decode(url.username().as_ref())
             .decode_utf8_lossy()
             .into_owned();
-        let password = percent_decode(url.password().unwrap().as_ref())
+        // "user:@host" (senha vazia) vem como None no crate url: senha vazia, nao panic.
+        let password = percent_decode(url.password().unwrap_or("").as_ref())
             .decode_utf8_lossy()
             .into_owned();
         let mut db_name = percent_decode(url.path().as_ref())
@@ -89,6 +91,12 @@ impl ConnParams {
         options
             .entry(String::from("compress"))
             .or_insert("false".to_string());
+        // page_size so vale como u32: erro de URL aqui, nao panic na hora de criar o banco.
+        if let Some(v) = options.get("page_size") {
+            if v.parse::<u32>().is_err() {
+                return Err(UrlError::InvalidValue("page_size".to_string(), v.clone()));
+            }
+        }
         Ok((
             ConnParams {
                 host,
@@ -123,4 +131,28 @@ fn test_conn_params() {
     let (_params, options) =
         ConnParams::from_url("firebird://user:pass@localhost/foo/bar.fdb?page_size=1234").unwrap();
     assert_eq!(&options["page_size"], "1234");
+}
+
+#[test]
+fn url_without_host_empty_password_or_bad_page_size_never_panics() {
+    // sem host: erro
+    assert!(matches!(
+        ConnParams::from_url("firebird:///db.fdb"),
+        Err(UrlError::BadUrl)
+    ));
+    // senha vazia (gerada por fb-pump com DB_PASS vazio): valida, senha ""
+    let (params, _) = ConnParams::from_url("firebird://SYSDBA:@host:3050/db.fdb").unwrap();
+    assert_eq!(&params.password, "");
+    assert_eq!(&params.username, "SYSDBA");
+    // sem senha nenhuma tambem
+    let (params, _) = ConnParams::from_url("firebird://SYSDBA@host/db.fdb").unwrap();
+    assert_eq!(&params.password, "");
+    // page_size que nao e u32
+    for bad in ["abc", "-1", "99999999999", ""] {
+        let url = format!("firebird://u:p@host/db.fdb?page_size={bad}");
+        assert!(
+            matches!(ConnParams::from_url(&url), Err(UrlError::InvalidValue(_, _))),
+            "{bad}"
+        );
+    }
 }

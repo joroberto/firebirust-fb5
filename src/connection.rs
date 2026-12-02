@@ -110,7 +110,10 @@ impl Connection {
             &client_secret,
         )?;
 
-        let page_size: u32 = conn_options["page_size"].parse().unwrap();
+        // Ja validado em ConnParams::from_url; sem unwrap mesmo assim.
+        let page_size: u32 = conn_options["page_size"].parse().map_err(|_| {
+            crate::error::UrlError::InvalidValue("page_size".to_string(), conn_options["page_size"].clone())
+        })?;
 
         wp.op_create(
             &conn_params.db_name,

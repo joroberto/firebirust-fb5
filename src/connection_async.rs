@@ -106,7 +106,9 @@ impl ConnectionAsync {
         )
         .await?;
 
-        let page_size: u32 = conn_options["page_size"].parse().unwrap();
+        let page_size: u32 = conn_options["page_size"].parse().map_err(|_| {
+            crate::error::UrlError::InvalidValue("page_size".to_string(), conn_options["page_size"].clone())
+        })?;
 
         wp.op_create(
             &conn_params.db_name,
@@ -317,18 +319,22 @@ impl ConnectionAsync {
 
     pub(crate) async fn _free_statement(&self, stmt_handle: i32, drop_type: i32) -> () {
         let mut wp = self.wp.borrow_mut();
-        wp.op_free_statement(stmt_handle, drop_type).await.unwrap();
+        // Limpeza em Drop: falha de I/O nao pode virar panic (o canal ja fica marcado).
+        if wp.op_free_statement(stmt_handle, drop_type).await.is_err() {
+            return;
+        }
         if (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
             wp.lazy_response_count += 1;
         } else {
-            wp.op_response().await.unwrap();
+            let _ = wp.op_response().await;
         }
     }
 
     // methods for Transaction
     pub(crate) async fn drop_transaction(&self, trans_handle: i32) -> () {
         let mut wp = self.wp.borrow_mut();
-        wp.op_rollback(trans_handle).await.unwrap();
-        wp.op_response().await.unwrap();
+        if wp.op_rollback(trans_handle).await.is_ok() {
+            let _ = wp.op_response().await;
+        }
     }
 }
