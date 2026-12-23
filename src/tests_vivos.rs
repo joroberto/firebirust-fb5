@@ -477,7 +477,7 @@ fn vivo_every_type_in_every_protocol_compression_and_cipher() {
                     assert_eq!(cipher.as_deref().map(str::trim_end), expected, "{case}");
 
                     let mut stmt = conn.prepare(sql).unwrap();
-                    let mut check = |id: usize, cells: &[CellValue]| {
+                    let check = |id: usize, cells: &[CellValue]| {
                         for ((column, cell), param) in columns.iter().zip(cells).zip(&rows[id]) {
                             assert!(is_the_same(column, cell, param), "{case}, linha {id}, {column}: {cell:?} em vez de {param:?}");
                         }

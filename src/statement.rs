@@ -235,8 +235,10 @@ impl StatementState {
         let result = self.query_inner(conn, params);
         // Erro num statement com autocommit: a transacao padrao nao fica aberta (desde que nao
         // haja trabalho pendente de statements sem autocommit nem snapshot mantido).
-        if result.is_err() && should_autocommit(self.autocommit, self.explicit_trans) {
-            conn.release_default_if_clean();
+        if let Err(e) = &result
+            && should_autocommit(self.autocommit, self.explicit_trans)
+        {
+            conn.autocommit_failed(e);
         }
         result
     }
@@ -270,7 +272,7 @@ impl StatementState {
                 self.rows_per_fetch,
             )?;
             let cursor = OpenCursor { conn, stmt_handle: self.stmt_handle };
-            let mut batch = conn.executed(autocommit, conn._read_rows(trans, &self.xsqlda, usize::MAX))?.complete()?;
+            let mut batch = conn._read_rows(trans, &self.xsqlda, usize::MAX)?.complete()?;
             loop {
                 let before = rows.len();
                 pending.extend(batch.pending.iter().map(|(row, column)| (before + row, *column)));
@@ -295,8 +297,7 @@ impl StatementState {
         } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
             // EXECUTE PROCEDURE com saida e DML ... RETURNING: uma linha so, por op_execute2.
             self.describe_output()?;
-            let answer = conn._execute_singleton(trans, self.stmt_handle, &params, &self.blr, &self.xsqlda);
-            let answer = conn.executed(autocommit, answer)?;
+            let answer = conn._execute_singleton(trans, self.stmt_handle, &params, &self.blr, &self.xsqlda)?;
             rows.extend(answer.rows);
             self.resolve_blobs(conn, &mut rows, &answer.pending, trans)?;
             self.last_affected = Some(rows.len());
@@ -304,8 +305,7 @@ impl StatementState {
                 conn.finish_autocommit()?;
             }
         } else {
-            let answer = conn._execute_statement(trans, self.stmt_handle, self.stmt_type, &params);
-            self.last_affected = conn.executed(autocommit, answer)?;
+            self.last_affected = conn._execute_statement(trans, self.stmt_handle, self.stmt_type, &params)?;
             if autocommit {
                 conn.finish_autocommit()?;
             }
@@ -318,14 +318,31 @@ impl StatementState {
         &mut self,
         conn: &Connection,
         params: Result<Vec<BoundParam>, Error>,
-        mut each: F,
+        each: F,
     ) -> Result<QueryEnd, Error>
     where
         F: FnMut(&Row) -> Result<ControlFlow<()>, Error>,
     {
         let autocommit = should_autocommit(self.autocommit, self.explicit_trans);
-        // Declarado antes do cursor: sai depois dele.
+        // Tambem num panic de `each`.
         let _undo = autocommit.then(|| UndoOnDrop(conn));
+        let result = self.query_each_inner(conn, params, each, autocommit);
+        if autocommit && let Err(e) = &result {
+            conn.autocommit_failed(e);
+        }
+        result
+    }
+
+    fn query_each_inner<F>(
+        &mut self,
+        conn: &Connection,
+        params: Result<Vec<BoundParam>, Error>,
+        mut each: F,
+        autocommit: bool,
+    ) -> Result<QueryEnd, Error>
+    where
+        F: FnMut(&Row) -> Result<ControlFlow<()>, Error>,
+    {
         self.last_affected = None;
         let params = params?;
         let trans = self.trans(conn)?;

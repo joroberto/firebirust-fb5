@@ -49,8 +49,10 @@ pub struct Connection {
     held: std::cell::Cell<bool>,
     /// Ligado pela versao assincrona quando largam a operacao em curso.
     interrupted: std::cell::RefCell<Arc<AtomicBool>>,
-    /// O comando em curso, com autocommit, pode ter gravado sobre o trabalho por confirmar de outro.
-    joined: std::cell::Cell<bool>,
+    /// Erro do comando em curso que deixou aberta a transacao padrao, com o trabalho de outro.
+    failure: std::cell::RefCell<Option<String>>,
+    /// O mesmo erro, depois que se perdeu com a future largada: o proximo `commit` o devolve.
+    unseen: std::cell::RefCell<Option<String>>,
     conn_params: ConnParams,
     conn_options: HashMap<String, String>,
 }
@@ -116,7 +118,8 @@ impl Connection {
             dirty: std::cell::Cell::new(false),
             held: std::cell::Cell::new(false),
             interrupted: Default::default(),
-            joined: Default::default(),
+            failure: Default::default(),
+            unseen: Default::default(),
             conn_params,
             conn_options,
         }
@@ -167,33 +170,46 @@ impl Connection {
     pub(crate) fn join_pending_work(&self) -> Result<(), Error> {
         if self.dirty.get() && !self.held.get() {
             self.check_interrupt()?;
+            if let Some(failure) = &*self.unseen.borrow() {
+                return Err(self.tell(failure.clone()));
+            }
             self.interrupted.take();
         }
         Ok(())
     }
 
-    /// `result` da execucao (com linhas, ate a primeira) de um comando. So aceito pelo servidor ele
-    /// pode ter gravado algo que o autocommit ainda vai confirmar.
-    pub(crate) fn executed<T>(&self, autocommit: bool, result: Result<T, Error>) -> Result<T, Error> {
-        self.joined.set(autocommit && result.is_ok() && self.dirty.get() && !self.held.get());
-        result
+    /// Um comando com autocommit falhou: a transacao padrao e desfeita, se era so dele. Senao fica
+    /// aberta, talvez com parte do que ele gravou, e quem chamou decide.
+    pub(crate) fn autocommit_failed(&self, error: &Error) {
+        let given_up = matches!(error, Error::IoError(e) if e.kind() == std::io::ErrorKind::Interrupted);
+        if self.has_pending_work() && !given_up {
+            self.failure.borrow_mut().get_or_insert_with(|| error.to_string());
+        }
+        self.release_default_if_clean();
+    }
+
+    /// Conta um erro que ninguem viu. Enquanto nao chegar a quem pediu, volta a ser contado.
+    fn tell(&self, failure: String) -> Error {
+        let message = format!("um comando largado falhou nesta transacao, que segue aberta (commit ou rollback): {failure}");
+        self.failure.replace(Some(failure));
+        Error::FirebirdError(super::error::FirebirdError::new(&message, 0))
     }
 
     /// Comeca um comando de quem pode larga-lo no meio, avisando por `interrupted`.
     pub(crate) fn begin_interruptible(&self, interrupted: Arc<AtomicBool>) {
         self.interrupted.replace(interrupted);
-        self.joined.set(false);
+        self.failure.take();
     }
 
     pub(crate) fn end_interruptible(&self) {
         self.interrupted.take();
     }
 
-    /// Ninguem viu como acabou o ultimo comando. Se o que ele gravou ainda estiver por confirmar,
-    /// junto com o trabalho de outro, entraria sem aviso no proximo commit: a conexao e inutilizada.
+    /// Ninguem viu como acabou o ultimo comando. O erro, se deixou a transacao aberta, fica para o
+    /// proximo `commit`, que senao confirmaria sem aviso o que o comando gravou antes de falhar.
     pub(crate) fn result_was_lost(&self) {
-        if self.joined.get() && self.dirty.get() {
-            self.mark_broken();
+        if let Some(failure) = self.failure.take() {
+            self.unseen.replace(Some(failure));
         }
     }
 
@@ -230,8 +246,15 @@ impl Connection {
 
     fn undo_default(&self) {
         if self.undo(self.trans_handle.get()) {
-            self.trans_handle.set(-1);
+            self.default_ended();
         }
+    }
+
+    fn default_ended(&self) {
+        self.trans_handle.set(-1);
+        self.held.set(false);
+        self.dirty.set(false);
+        self.unseen.take();
     }
 
     /// Rollback que ninguem pediu, com o prazo ja escolhido; `true` = a transacao acabou. Recusado,
@@ -255,8 +278,6 @@ impl Connection {
         if self.trans_handle.get() < 0 || self.is_broken() {
             return;
         }
-        self.held.set(false);
-        self.dirty.set(false);
         self.wp.borrow_mut().begin_cleanup();
         self.undo_default();
     }
@@ -285,11 +306,15 @@ impl Connection {
         self.trans_handle.set(handle);
     }
 
-    /// Encerra a transacao padrao (commit ou rollback final, sem retaining). Sem transacao: nada.
+    /// Encerra a transacao padrao (commit ou rollback final, sem retaining). Sem transacao: nada. O
+    /// commit antes devolve, uma vez, o erro que ninguem viu.
     fn end_default(&self, commit: bool) -> Result<(), Error> {
         let handle = self.trans_handle.get();
         if handle < 0 {
             return Ok(());
+        }
+        if commit && let Some(failure) = self.unseen.take() {
+            return Err(self.tell(failure));
         }
         let mut wp = self.wp.borrow_mut();
         if commit {
@@ -298,9 +323,7 @@ impl Connection {
             wp.op_rollback(handle)?;
         }
         wp.op_response_end()?;
-        self.trans_handle.set(-1);
-        self.held.set(false);
-        self.dirty.set(false);
+        self.default_ended();
         Ok(())
     }
 
@@ -322,11 +345,10 @@ impl Connection {
         if trans.is_some() {
             return executed;
         }
-        let executed = self.executed(true, executed);
         // Commit recusado: sem o rollback, o que foi gravado iria no commit do proximo comando.
         let ended = executed.and_then(|_| self.finish_autocommit());
-        if ended.is_err() {
-            self.release_default_if_clean();
+        if let Err(e) = &ended {
+            self.autocommit_failed(e);
         }
         ended
     }
@@ -698,9 +720,7 @@ impl Connection {
         if how == BatchEnd::Rollback && ended.is_err() {
             wp.mark_channel_failed();
         } else if how != BatchEnd::Keep && ended.is_ok() {
-            self.trans_handle.set(-1);
-            self.held.set(false);
-            self.dirty.set(false);
+            self.default_ended();
         }
         (released, ended)
     }

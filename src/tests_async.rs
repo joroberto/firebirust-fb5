@@ -531,12 +531,16 @@ fn what_an_abandoned_call_opened_in_the_default_transaction_is_undone() {
 /// Conexao com a transacao padrao aberta e trabalho por confirmar, de um `prepare_no_autocommit`.
 fn connect_with_pending_work(server: &FakeServer) -> ConnectionAsync {
     let conn = connect(server);
+    leave_pending_work(&conn);
+    conn
+}
+
+fn leave_pending_work(conn: &ConnectionAsync) {
     let pending = conn.handle.call(|worker| {
         worker.conn.test_set_default(TRANS);
         worker.conn.mark_dirty();
     });
     block_on(pending).unwrap();
-    conn
 }
 
 /// Sobre o trabalho por confirmar de outro comando nao da para desfazer so o que foi largado: ja
@@ -599,127 +603,144 @@ fn an_abandoned_command_never_stays_pending_with_the_work_of_another() {
     server.verify();
 }
 
-/// O mesmo, com o commit recusado: ninguem ve o erro, entao a conexao e inutilizada em vez de levar
-/// a gravacao para o proximo commit. Recusado o proprio comando, nada dele ficou e ela segue boa.
+/// Comando largado que falhou sobre o trabalho por confirmar de outro, ou no snapshot mantido: o erro
+/// que ninguem viu volta uma vez no commit seguinte, sem ir ao servidor, com a transacao inteira. O
+/// que ele deixou gravado, se deixou, so e confirmado por quem ja sabe disso.
 #[test]
-fn a_refused_commit_nobody_saw_ends_the_connection() {
+fn an_error_nobody_saw_is_told_by_the_next_commit() {
     let refused = || response(0, &crate::wireprotocol::fluxo_de_fio::gds_error());
-    for ready_before_abandoning in [false, true] {
+    let told = |result: Result<(), Error>, conn: &ConnectionAsync| {
+        let message = result.unwrap_err().to_string();
+        assert!(message.starts_with("um comando largado falhou nesta transacao"), "{message}");
+        assert!(!conn.is_broken());
+    };
+    let lose = |conn: &mut ConnectionAsync, wait: u64| {
+        let mut stmt = block_on(conn.prepare(SQL)).unwrap();
+        let mut query = stmt.query(());
+        assert!(poll_once(&mut query).is_pending());
+        thread::sleep(Duration::from_millis(wait));
+        drop(query);
+    };
+
+    // execucao recusada; recusa antes da primeira linha; erro no 2o lote, com linhas ja entregues
+    let answers: [(Vec<Vec<u8>>, bool); 3] = [
+        (vec![join(&[refused(), refused()])], false),
+        (vec![join(&[ok(1), refused()])], true),
+        (vec![join(&[ok(1), rows(0..2, true)]), refused()], true),
+    ];
+    for (n, (answers, opened)) in answers.into_iter().enumerate() {
+        for (held, wait) in [(false, 100), (false, 20), (true, 100)] {
+            let mut steps = Vec::new();
+            if held {
+                steps.extend([Step::Skip, Step::Send(response(TRANS as u32, &[]))]);
+            }
+            steps.extend(prepared(false, ISC_INFO_SQL_STMT_SELECT));
+            for answer in &answers {
+                steps.extend([Step::Skip, Step::Pause(Duration::from_millis(40)), Step::Send(answer.clone())]);
+            }
+            let mut last = vec![free(2), end(OP_COMMIT)];
+            if opened {
+                last.insert(0, free(1));
+            }
+            steps.extend([Step::Expect(join(&last)), Step::Send(ok(last.len()))]);
+            let server = FakeServer::new(steps);
+            let mut conn = if held {
+                let mut conn = connect(&server);
+                block_on(conn.hold_snapshot()).unwrap();
+                conn
+            } else {
+                connect_with_pending_work(&server)
+            };
+            lose(&mut conn, wait);
+            eprintln!("caso {n}, snapshot={held}, espera={wait}");
+            told(block_on(conn.commit()), &conn);
+            block_on(conn.commit()).unwrap();
+            drop(conn);
+            server.verify();
+        }
+    }
+
+    // commit recusado: a transacao segue com quem chamou
+    for wait in [150, 20] {
         let server = FakeServer::new(vec![
             Step::Expect(immediate(TRANS, "A")),
-            Step::Pause(Duration::from_millis(60)),
+            Step::Pause(Duration::from_millis(40)),
             Step::Send(ok(1)),
             Step::Expect(end(OP_COMMIT)),
             Step::Send(refused()),
-            Step::Closed,
+            Step::Expect(end(OP_ROLLBACK)),
+            Step::Send(ok(1)),
+            Step::Expect(end(OP_COMMIT)),
+            Step::Send(ok(1)),
         ]);
         let mut conn = connect_with_pending_work(&server);
         let mut sent = conn.execute_batch("A");
         assert!(poll_once(&mut sent).is_pending());
-        thread::sleep(Duration::from_millis(if ready_before_abandoning { 200 } else { 20 }));
+        thread::sleep(Duration::from_millis(wait));
         drop(sent);
-        assert!(block_on(conn.commit()).is_err(), "pronto={ready_before_abandoning}: confirmou o que ninguem viu");
-        assert!(conn.is_broken(), "pronto={ready_before_abandoning}");
-        drop(conn);
-        server.verify();
-    }
-    // com quem chamou a ver o erro, a transacao e dele
-    let server = FakeServer::new(vec![
-        Step::Expect(immediate(TRANS, "A")),
-        Step::Send(ok(1)),
-        Step::Expect(end(OP_COMMIT)),
-        Step::Send(refused()),
-        Step::Expect(end(OP_ROLLBACK)),
-        Step::Send(ok(1)),
-    ]);
-    let mut conn = connect_with_pending_work(&server);
-    assert!(block_on(conn.execute_batch("A")).is_err());
-    block_on(conn.rollback()).unwrap();
-    drop(conn);
-    server.verify();
-    // comando recusado
-    let server = FakeServer::new(vec![
-        Step::Expect(immediate(TRANS, "A")),
-        Step::Pause(Duration::from_millis(60)),
-        Step::Send(refused()),
-        Step::Expect(end(OP_COMMIT)),
-        Step::Send(ok(1)),
-    ]);
-    let mut conn = connect_with_pending_work(&server);
-    let mut sent = conn.execute_batch("A");
-    assert!(poll_once(&mut sent).is_pending());
-    thread::sleep(Duration::from_millis(20));
-    drop(sent);
-    block_on(conn.commit()).unwrap();
-    drop(conn);
-    server.verify();
-}
-
-/// Resultado que ninguem viu, mas que nao deixou nada por confirmar: a conexao segue boa, com o
-/// trabalho anterior ou o snapshot mantido. Com erro no meio das linhas nao da para saber.
-#[test]
-fn a_lost_result_only_ends_the_connection_when_something_may_be_pending() {
-    let refused = || response(0, &crate::wireprotocol::fluxo_de_fio::gds_error());
-    let lose = |conn: &mut ConnectionAsync| {
-        let mut stmt = block_on(conn.prepare(SQL)).unwrap();
-        let mut query = stmt.query(());
-        assert!(poll_once(&mut query).is_pending());
+        // o commit que traria o erro, tambem largado: ninguem viu ainda
+        let mut commit = conn.commit();
+        assert!(poll_once(&mut commit).is_pending());
         thread::sleep(Duration::from_millis(100));
-        drop(query);
-    };
-    // recusada na execucao, antes de abrir o cursor, e na primeira linha (trava ocupada)
-    for (answer, freed) in [([refused(), refused()], vec![free(2)]), ([ok(1), refused()], vec![free(1), free(2)])] {
-        let mut steps = prepared(false, ISC_INFO_SQL_STMT_SELECT);
-        let responses = freed.len() + 1;
-        steps.extend([
-            Step::Skip,
-            Step::Send(join(&answer)),
-            Step::Expect(join(&[freed, vec![end(OP_COMMIT)]].concat())),
-            Step::Send(ok(responses)),
-        ]);
-        let server = FakeServer::new(steps);
-        let mut conn = connect_with_pending_work(&server);
-        lose(&mut conn);
+        drop(commit);
+        // outro comando com autocommit confirmaria tudo: nem e enviado
+        told(block_on(conn.execute_batch("B")), &conn);
+        if wait == 20 {
+            told(block_on(conn.commit()), &conn);
+        }
+        block_on(conn.rollback()).unwrap();
+        // a transacao seguinte nao tem nada com isso
+        leave_pending_work(&conn);
         block_on(conn.commit()).unwrap();
         drop(conn);
         server.verify();
     }
+}
 
-    // leitura completa num snapshot mantido
-    let mut steps = vec![Step::Skip, Step::Send(response(TRANS as u32, &[]))];
-    steps.extend(prepared(false, ISC_INFO_SQL_STMT_SELECT));
-    steps.extend([
-        Step::Skip,
-        Step::Send(join(&[ok(1), rows(0..2, false)])),
-        Step::Expect(join(&[free(1), free(2), end(OP_COMMIT)])),
-        Step::Send(ok(3)),
+/// Erro que chegou a quem pediu, leitura largada que deu certo ou que parou por ter sido largada: o
+/// commit seguinte nao reclama.
+#[test]
+fn the_next_commit_only_tells_an_error_nobody_saw() {
+    let refused = || response(0, &crate::wireprotocol::fluxo_de_fio::gds_error());
+    let server = FakeServer::new(vec![
+        Step::Expect(immediate(TRANS, "A")),
+        Step::Send(refused()),
+        Step::Expect(end(OP_COMMIT)),
+        Step::Send(ok(1)),
     ]);
-    let server = FakeServer::new(steps);
-    let mut conn = connect(&server);
-    block_on(conn.hold_snapshot()).unwrap();
-    block_on(conn.handle.call(|worker| worker.conn.mark_dirty())).unwrap();
-    lose(&mut conn);
+    let mut conn = connect_with_pending_work(&server);
+    assert!(block_on(conn.execute_batch("A")).is_err());
+    let mut other = conn.handle.call(|_| ());
+    assert!(poll_once(&mut other).is_pending());
+    thread::sleep(Duration::from_millis(50));
+    drop(other);
     block_on(conn.commit()).unwrap();
     drop(conn);
     server.verify();
 
-    // erro no 2o lote: uma procedure selecionavel pode ter gravado
-    let mut steps = prepared(false, ISC_INFO_SQL_STMT_SELECT);
-    steps.extend([
-        Step::Skip,
-        Step::Send(join(&[ok(1), rows(0..2, true)])),
-        Step::Skip,
-        Step::Send(refused()),
-        Step::Expect(free(1)),
-        Step::Closed,
-    ]);
-    let server = FakeServer::new(steps);
-    let mut conn = connect_with_pending_work(&server);
-    lose(&mut conn);
-    assert!(block_on(conn.commit()).is_err());
-    assert!(conn.is_broken());
-    drop(conn);
-    server.verify();
+    for (more, wait) in [(false, 120), (true, 20)] {
+        let mut steps = vec![Step::Skip, Step::Send(response(TRANS as u32, &[]))];
+        steps.extend(prepared(false, ISC_INFO_SQL_STMT_SELECT));
+        steps.extend([
+            Step::Skip,
+            Step::Pause(Duration::from_millis(60)),
+            Step::Send(join(&[ok(1), rows(0..2, more)])),
+            Step::Expect(join(&[free(1), free(2), end(OP_COMMIT)])),
+            Step::Send(ok(3)),
+        ]);
+        let server = FakeServer::new(steps);
+        let mut conn = connect(&server);
+        block_on(conn.hold_snapshot()).unwrap();
+        let mut stmt = block_on(conn.prepare(SQL)).unwrap();
+        let mut query = stmt.query(());
+        assert!(poll_once(&mut query).is_pending());
+        thread::sleep(Duration::from_millis(wait));
+        drop(query);
+        drop(stmt);
+        block_on(conn.commit()).unwrap();
+        drop(conn);
+        server.verify();
+    }
 }
 
 /// `panic` na funcao de `query_each`: como na sincrona, chega a quem chamou, a transacao e desfeita
