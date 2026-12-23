@@ -500,20 +500,40 @@ println!("Column names: {:?}", stmt.column_names());
 
 ## Performance
 
-Benchmark comparison with Go driver (firebirdsql v0.9.10):
+Against the Go driver (`joroberto/firebird-go` `53e5087`), Firebird 5.0.4, median in ms, December 2026. "Network": Windows
+client, about 3.5 ms away. "Same machine": Linux client next to the server, which shows the cost of the driver itself.
 
-| Test | Go | Rust | Difference |
-|------|-----|------|------------|
-| Simple SELECT (1000x) | 870ms | **717ms** | +18% Rust |
-| SELECT with JOIN (100x) | 11676ms | 11500ms | +1.5% Rust |
-| GROUP BY aggregation (50x) | 53924ms | 53800ms | +0.2% Rust |
-| Correlated subquery (30x) | 149ms | **120ms** | +19% Rust |
-| Bulk INSERT (10000) | **5200ms** | 6850ms | -24% Go |
-| Bulk UPDATE (5000) | 33ms | 36ms | -8% Go |
-| Large FETCH (50000) | 283ms | **203ms** | +28% Rust |
-| Small transactions (500x) | 866ms | **750ms** | +13% Rust |
+| Test | Network: Go | Network: Rust | Same machine: Go | Same machine: Rust |
+|------|---:|---:|---:|---:|
+| 300 short queries with 5 joins | 1149 | 1135 | 66 | 45 |
+| 100 queries without reusing `prepare` | 2460 | 1470 | 130 | 100 |
+| 8 connections, 529,046 rows | 2098 | 2023 | 1414 | 1214 |
+| 5 joins, 72,132 rows | 558 | 549 | 511 | 505 |
+| 20,000 rows with `execute_many`: insert / update | 573 / 455 | 508 / 366 | 398 / 253 | 391 / 240 |
+| 20,000 rows with `EXECUTE BLOCK`: insert / update | 1409 / 1108 | 1417 / 1095 | 445 / 300 | 416 / 313 |
+| Write 10 BLOBs of 1 MB | 2660 | 691 | 344 | 225 |
 
-Rust outperforms Go in 6 of 8 tests, with significant advantages in read operations.
+Best options of each driver. Differences of up to 5% are noise. On Linux the Rust program uses `mimalloc` (see below). The
+programs and the full tables are in `cmd/bench-rust` of `escola-firebird-tools`.
+
+### Linux with musl: choose the allocator
+
+The memory allocator of musl is slow and makes threads wait for each other. In a program built for
+`x86_64-unknown-linux-musl`, with 8 connections reading at the same time, it doubles the time (2326 ms against 1214) and
+uses 8 times the processor. The choice belongs to the program, not to the driver:
+
+```toml
+[dependencies]
+mimalloc = { version = "0.1", default-features = false }
+```
+
+```rust,ignore
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+```
+
+In exchange, peak memory in these tests went from 18 to 50 MB. A program with a single connection can do without it.
+Windows is not affected; the `gnu` target was not measured.
 
 ## License
 

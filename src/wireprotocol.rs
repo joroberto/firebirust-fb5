@@ -2949,7 +2949,10 @@ pub(crate) mod fluxo_de_fio {
 
     #[test]
     fn packets_are_padded_by_the_value_size_and_the_output_buffer_shrinks_back() {
-        let mut wp = mute_wire(vec![], 3);
+        // O servidor le tudo: 3 MB nao cabem nos buffers do sistema (em Linux o envio ficaria parado).
+        let mut wp = wire_to(vec![], 3, |stream| {
+            let _ = std::io::copy(stream, &mut std::io::sink());
+        });
         for start in 0..4 {
             for n in 0..10 {
                 let value = vec![9u8; n];

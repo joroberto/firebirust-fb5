@@ -50,6 +50,12 @@ runtime, and the `async-std` dependency is gone. Existing code compiles unchange
 - allocate + prepare, execute + row count and close cursor + commit each travel in one packet.
 - The column descriptor is sent only with the first request of each execution.
 - New option `fetch_size` (1 to 1000, default 400).
+- `execute_many` sends 128 KB per execution, or 2,000 rows if that is more (it was 12 MB). Beyond 128 KB the server moves
+  the batch to its temporary space: 20,000 rows on the same machine went from 574 to 414 ms, over the network from 552 to 508.
+
+### Checked on Linux
+The whole suite runs on Linux (x86_64, musl) next to a Firebird 5.0.4, in debug and in release. For programs with many
+threads built for musl, see the note about the allocator in the README.
 
 ## v0.6.0 - 2026-01
 

@@ -67,7 +67,8 @@ pub struct WireChannel {
 impl WireChannel {
     /// `connect_timeout`: prazo por endereco para abrir o TCP; `socket_timeout`: prazo de cada
     /// leitura e escrita no socket (None = comportamento antigo, sem prazo). Ambos opcionais
-    /// pela URL (`?connect_timeout=15&socket_timeout=30`, em segundos).
+    /// pela URL (`?connect_timeout=15&socket_timeout=30`, em segundos). O prazo recomeca quando
+    /// passa algum dado: em Linux um envio grande a quem parou de ler foi cortado em 3 prazos.
     pub fn new(
         host: &str,
         port: u16,
@@ -388,6 +389,8 @@ impl WireChannel {
 mod leitura {
     use super::*;
     use crate::fake_server::{FakeServer, Step};
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
     use std::time::Instant;
 
     const LIMIT: Duration = Duration::from_secs(3);
@@ -404,6 +407,26 @@ mod leitura {
             channel.set_crypt_key(b"ChaCha", KEY, &[7u8; 12]).unwrap();
         }
         channel
+    }
+
+    /// Quem para de ler enche os buffers: o envio seguinte tem de acabar em erro, pelo prazo do socket.
+    #[test]
+    fn a_server_that_stops_reading_ends_a_long_send_by_the_socket_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut channel = WireChannel::new("127.0.0.1", port, None, Some(Duration::from_secs(1))).unwrap();
+        let _silent = listener.accept().unwrap();
+        // O Windows aceita um envio de qualquer tamanho enquanto o buffer nao encheu: um depois do outro.
+        let (mut started, block) = (Instant::now(), vec![7; 1 << 20]);
+        let mut send = || {
+            started = Instant::now();
+            channel.write(&block).and_then(|_| channel.flush())
+        };
+        let e = (0..256).find_map(|_| send().err()).expect("256 MB sem ninguem ler");
+        eprintln!("envio cortado em {:?}: {e:?}", started.elapsed());
+        assert!(matches!(&e, Error::IoError(io) if matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)), "{e:?}");
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+        assert!(channel.flush().is_err(), "o canal nao serve mais");
     }
 
     /// Metade do opcode, prazo vencido (espera de evento) e a outra metade: cada byte e decifrado

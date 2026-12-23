@@ -80,7 +80,12 @@ impl From<BatchError> for Error {
 const MAX_TEXT: usize = 32_765;
 /// Cada envio leva no maximo isto, medido no formato do servidor (ele o decodifica de uma vez).
 const MAX_PACKET: usize = 1024 * 1024;
-/// Cada execucao leva no maximo isto: o servidor guarda as linhas num buffer de 16 MB.
+/// Cada execucao leva isto: ate 128 KB o servidor guarda as linhas em memoria; o que passa vai para a
+/// area temporaria dele e a gravacao fica uns 40% mais lenta.
+const GROUP: usize = 128 * 1024;
+/// Mas nunca menos linhas que isto: com linhas compridas, a ida e volta de cada execucao custaria mais.
+const MIN_GROUP_ROWS: usize = 2000;
+/// Nem mais que isto: o servidor recusa mais de 16 MB por execucao.
 const MAX_GROUP: usize = 12 * 1024 * 1024;
 
 const BLR_TEXT: u8 = 14;
@@ -488,7 +493,7 @@ impl StatementState {
         progress: &mut Progress,
     ) -> Result<(), Error> {
         let per_packet = (MAX_PACKET / format.aligned).max(1);
-        let per_group = (MAX_GROUP / format.aligned).max(1);
+        let per_group = (GROUP / format.aligned).max(MIN_GROUP_ROWS).min(MAX_GROUP / format.aligned);
         for start in (0..rows.len()).step_by(per_group) {
             conn.check_interrupt()?;
             let group = start..rows.len().min(start + per_group);

@@ -497,29 +497,32 @@ fn an_incoherent_state_breaks_the_connection() {
     }
 }
 
-/// Uma linha comprida faz cada mensagem ocupar 32 KB no servidor: no maximo 1 MB por envio e 12 MB
-/// por execucao, com um commit so no fim.
+/// Cada execucao leva 128 KB, que o servidor guarda em memoria, ou 2.000 linhas se der mais, sem
+/// passar de 12 MB; cada envio, no maximo 1 MB; e ha um commit so no fim. O que conta e o tamanho da
+/// linha no servidor, onde todas ocupam o da mais comprida.
 #[test]
 fn large_batches_are_split_by_the_size_the_server_uses() {
-    const TOTAL: usize = 400;
-    let long = "x".repeat(32_765);
-    let rows: Vec<(i32, &str)> = (0..TOTAL).map(|i| (i as i32, if i == 0 { &long[..] } else { "y" })).collect();
-    let blr = [5, 2, 4, 0, 4, 0, 8, 0, 7, 0, 37, 0xfd, 0x7f, 7, 0, 255, 76];
-    // 4 + 2 | 2 + 32765 (+1) + 2 = 32776, multiplo de 8
-    let create = join(&[
-        u32b(OP_BATCH_CREATE), u32b(STMT), xdr(&blr), u32b(32_776), xdr(&[1, 2, 4, 0, 0, 0, 1, 0, 0, 0]),
-    ]);
-    let (packet, group) = (1024 * 1024 / 32_776, 12 * 1024 * 1024 / 32_776);
-    assert!(group < TOTAL);
-    let mut steps = vec![Step::Expect(join(&[create, info()])), Step::Send(ok(2))];
-    for part in rows.chunks(group) {
-        let packets: Vec<Vec<u8>> = part.chunks(packet).map(messages).collect();
-        steps.push(Step::Expect(join(&[packets.concat(), exec()])));
-        steps.push(Step::Send(join(&[ok(packets.len()), state(&vec![1; part.len()], &[], &[])])));
+    // 4 + 2 | 2 + texto (+1) + 2, arredondado para multiplo de 8
+    for (longest, message, aligned, group, total) in
+        [(1, 12, 16, 8192, 9000), (1000, 1010, 1016, 2000, 2100), (32_765, 32_776, 32_776, 383, 400)]
+    {
+        let long = "x".repeat(longest);
+        let rows: Vec<(i32, &str)> = (0..total).map(|i| (i, if i == 0 { &long[..] } else { "y" })).collect();
+        let [low, high] = (longest as u16).to_le_bytes();
+        let blr = [5, 2, 4, 0, 4, 0, 8, 0, 7, 0, 37, low, high, 7, 0, 255, 76];
+        let create = join(&[
+            u32b(OP_BATCH_CREATE), u32b(STMT), xdr(&blr), u32b(message), xdr(&[1, 2, 4, 0, 0, 0, 1, 0, 0, 0]),
+        ]);
+        let mut steps = vec![Step::Expect(join(&[create, info()])), Step::Send(ok(2))];
+        for part in rows.chunks(group) {
+            let packets: Vec<Vec<u8>> = part.chunks(1024 * 1024 / aligned).map(messages).collect();
+            steps.push(Step::Expect(join(&[packets.concat(), exec()])));
+            steps.push(Step::Send(join(&[ok(packets.len()), state(&vec![1; part.len()], &[], &[])])));
+        }
+        steps.extend(finish(OP_COMMIT));
+        let (outcome, affected, _) = run(steps, &rows);
+        assert_eq!((outcome.unwrap().affected.len(), affected), (rows.len(), Some(rows.len())), "texto de {longest}");
     }
-    steps.extend(finish(OP_COMMIT));
-    let (outcome, affected, _) = run(steps, &rows);
-    assert_eq!((outcome.unwrap().affected.len(), affected), (TOTAL, Some(TOTAL)));
 }
 
 /// Servidor que responde a cada pedido (sem respostas adiadas).

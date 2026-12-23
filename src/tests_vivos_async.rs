@@ -2,7 +2,7 @@
 //! dos testes.
 
 use crate::tests_async::block_on;
-use crate::tests_vivos::TestDb;
+use crate::tests_vivos::{TestDb, slow_line};
 use crate::{Connection, ConnectionAsync, ConnectionPoolAsync, Error, PoolOptions, ToSqlParam};
 use std::future::Future;
 use std::ops::ControlFlow::Continue;
@@ -127,7 +127,7 @@ async fn cut<F: Future>(tokio: bool, after: Duration, future: F) -> Option<F::Ou
     None
 }
 
-/// Larga cada operacao em varios momentos (a rede leva alguns milissegundos por ida e volta) e usa a
+/// Larga cada operacao em varios momentos (a linha leva 4 ms ou mais por ida e volta) e usa a
 /// conexao em seguida: no servidor nao pode sobrar transacao nem statement, e a gravacao numa
 /// transacao explicita e inteira ou nenhuma.
 async fn abandon_everything(url: String, tokio: bool) {
@@ -185,9 +185,10 @@ fn vivo_async_abandoned_futures_leave_nothing_open() {
     conn.execute_batch("CREATE TABLE PARES (A INTEGER)").unwrap();
     conn.execute_batch(NUMBERS).unwrap();
     let runtime = runtime(2);
+    let line = slow_line(Duration::from_millis(2));
     // As duas alteram as mesmas linhas, mas `UPDATE ... SET N = N` espera a outra e segue.
-    let task = runtime.spawn(abandon_everything(db.url(""), true));
-    block_on(abandon_everything(db.url("compress=true"), false));
+    let task = runtime.spawn(abandon_everything(db.url_through(&line, ""), true));
+    block_on(abandon_everything(db.url_through(&line, "compress=true"), false));
     runtime.block_on(task).unwrap();
     assert_eq!(number(&mut conn, "SELECT COUNT(*) FROM PARES WHERE A < 0"), 0);
     let broken = "SELECT COUNT(*) FROM (SELECT A FROM PARES GROUP BY A HAVING MOD(COUNT(*), 2) <> 0)";
@@ -196,7 +197,7 @@ fn vivo_async_abandoned_futures_leave_nothing_open() {
     // `connect` largado em cada fase (TCP, autenticacao, attach)
     runtime.block_on(async {
         for step in 0..40u64 {
-            let _ = tokio::time::timeout(Duration::from_millis(step * 2), ConnectionAsync::connect(&db.url(""))).await;
+            let _ = tokio::time::timeout(Duration::from_millis(step * 2), ConnectionAsync::connect(&db.url_through(&line, ""))).await;
         }
     });
     wait_alone(&mut conn);

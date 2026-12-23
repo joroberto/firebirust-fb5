@@ -9,12 +9,13 @@ use std::env;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::ControlFlow::{Break, Continue};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) struct TestDb {
+    name: String,
     url: String,
 }
 
@@ -34,11 +35,16 @@ impl TestDb {
             std::process::id(),
         );
         Connection::create_database(&url).expect("criar o banco de teste");
-        Some(TestDb { url })
+        Some(TestDb { name: name.to_owned(), url })
     }
 
     pub(crate) fn url(&self, options: &str) -> String {
         format!("{}?{options}", self.url)
+    }
+
+    /// O mesmo banco, passando por um intermediario.
+    pub(crate) fn url_through(&self, address: &str, options: &str) -> String {
+        self.url(options).replace(&format!("@{}/", test_host()), &format!("@{address}/"))
     }
 
     pub(crate) fn connect(&self, options: &str) -> Connection {
@@ -46,14 +52,29 @@ impl TestDb {
     }
 }
 
+fn test_host() -> String {
+    env::var("FIREBIRD_TEST_HOST").unwrap()
+}
+
 impl Drop for TestDb {
     fn drop(&mut self) {
-        let mut conn = self.connect("");
         // Conexao que o teste deixou aberta impediria a remocao.
         let others = "DELETE FROM MON$ATTACHMENTS WHERE MON$ATTACHMENT_ID <> CURRENT_CONNECTION AND MON$SYSTEM_FLAG = 0";
-        let _ = conn.execute(others, ());
-        if let Err(e) = conn.test_drop_database() {
-            eprintln!("O BANCO DE TESTE FICOU NO SERVIDOR: {e:?}");
+        let remove = || {
+            let mut conn = Connection::connect(&self.url(""))?;
+            let _ = conn.execute(others, ());
+            conn.test_drop_database()
+        };
+        // Logo depois de fechar muitas conexoes o servidor ainda responde "object DATABASE is in use".
+        let started = Instant::now();
+        while let Err(e) = remove() {
+            if started.elapsed() > Duration::from_secs(10) {
+                let problem = format!("O BANCO DE TESTE FICOU NO SERVIDOR ({}): {e:?}", self.name);
+                assert!(thread::panicking(), "{problem}");
+                eprintln!("{problem}");
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -552,55 +573,87 @@ fn vivo_locks_and_errors_inside_a_transaction() {
     assert_eq!(left, 2500);
 }
 
-/// Intermediario que derruba a conexao num pedido escolhido.
+/// Linha com `delay` em cada sentido. No servidor da propria maquina as operacoes terminam antes de
+/// dar tempo de larga-las no meio.
+pub(crate) fn slow_line(delay: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(server) = TcpStream::connect(test_host()) else { continue };
+            let _ = (client.set_nodelay(true), server.set_nodelay(true));
+            let back = (server.try_clone().unwrap(), client.try_clone().unwrap());
+            for (mut from, mut to) in [(client, server), back] {
+                thread::spawn(move || {
+                    let mut buffer = vec![0; 1 << 16];
+                    while let Ok(n @ 1..) = from.read(&mut buffer) {
+                        thread::sleep(delay);
+                        if to.write_all(&buffer[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
+                });
+            }
+        }
+    });
+    address
+}
+
+/// Intermediario que derruba a conexao depois de um numero escolhido de bytes de pedido.
 struct Cutter {
     address: String,
-    /// Pedidos que ainda passam.
-    allowed: Arc<AtomicI64>,
+    /// Bytes de pedido que ainda passam. Com o ultimo, as respostas param de voltar.
+    left: Arc<AtomicI64>,
+    /// `left` a cada resposta devolvida: onde termina cada pedido.
+    answered: Arc<Mutex<Vec<i64>>>,
 }
 
 impl Cutter {
-    /// `deliver`: o ultimo pedido permitido chega ao servidor e so a resposta se perde.
-    fn new(deliver: bool) -> Cutter {
+    fn new() -> Cutter {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        let allowed = Arc::new(AtomicI64::new(i64::MAX));
-        let left = allowed.clone();
+        let (left, answered) = (Arc::new(AtomicI64::new(i64::MAX)), Arc::new(Mutex::new(Vec::new())));
+        let (budget, answers) = (left.clone(), answered.clone());
         thread::spawn(move || {
-            let (client, _) = listener.accept().unwrap();
-            let server = TcpStream::connect(env::var("FIREBIRD_TEST_HOST").unwrap()).unwrap();
+            let (mut client, _) = listener.accept().unwrap();
+            let mut server = TcpStream::connect(test_host()).unwrap();
             let _ = (client.set_nodelay(true), server.set_nodelay(true));
-            let (mut answers, mut back) = (server.try_clone().unwrap(), client.try_clone().unwrap());
-            let muted = left.clone();
+            let (mut from, mut back) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+            let muted = budget.clone();
             thread::spawn(move || {
                 let mut buffer = vec![0; 1 << 16];
-                while let Ok(n @ 1..) = answers.read(&mut buffer) {
-                    if muted.load(Ordering::SeqCst) > 0 && back.write_all(&buffer[..n]).is_err() {
-                        break;
+                while let Ok(n @ 1..) = from.read(&mut buffer) {
+                    let left = muted.load(Ordering::SeqCst);
+                    if left > 0 {
+                        answers.lock().unwrap().push(left);
+                        if back.write_all(&buffer[..n]).is_err() {
+                            break;
+                        }
                     }
                 }
                 let _ = back.shutdown(Shutdown::Both);
             });
-            let (mut requests, mut forward) = (client, server);
             let mut buffer = vec![0; 1 << 20];
-            while let Ok(n @ 1..) = requests.read(&mut buffer) {
-                let last = left.fetch_sub(1, Ordering::SeqCst) <= 1;
-                if (!last || deliver) && forward.write_all(&buffer[..n]).is_err() {
+            while let Ok(n @ 1..) = client.read(&mut buffer) {
+                let left = budget.fetch_sub(n as i64, Ordering::SeqCst);
+                let pass = n.min(left.max(0) as usize);
+                if server.write_all(&buffer[..pass]).is_err() {
                     break;
                 }
-                if last {
+                if left <= n as i64 {
                     thread::sleep(Duration::from_millis(60)); // tempo de o servidor atender
                     break;
                 }
             }
-            let _ = (forward.shutdown(Shutdown::Both), requests.shutdown(Shutdown::Both));
+            let _ = (server.shutdown(Shutdown::Both), client.shutdown(Shutdown::Both));
         });
-        Cutter { address, allowed }
+        Cutter { address, left, answered }
     }
 }
 
-/// Conexao derrubada em cada pedido de um `execute_many`, antes de o pedido chegar e depois dele,
-/// antes da resposta: ou grava tudo ou nada, e o driver nunca afirma o que nao sabe.
+/// Conexao derrubada no meio de cada pedido de um `execute_many`, no ultimo byte dele e logo depois
+/// dele, antes da resposta: ou grava tudo ou nada, e o driver nunca afirma o que nao sabe.
 #[test]
 fn vivo_a_batch_cut_at_every_request_is_all_or_nothing() {
     const ROWS: i32 = 3000;
@@ -608,38 +661,52 @@ fn vivo_a_batch_cut_at_every_request_is_all_or_nothing() {
     let mut conn = db.connect("");
     conn.execute_batch("CREATE TABLE T (CASO INTEGER, N INTEGER, V VARCHAR(200))").unwrap();
     let mut case = 0;
-    for deliver in [false, true] {
-        let mut outcomes = Vec::new();
-        for allowed in 1.. {
-            case += 1;
-            let cutter = Cutter::new(deliver);
-            let host = format!("@{}/", env::var("FIREBIRD_TEST_HOST").unwrap());
-            let url = db.url("socket_timeout=10").replace(&host, &format!("@{}/", cutter.address));
-            let mut cut = Connection::connect(&url).unwrap();
-            let mut stmt = cut.prepare("INSERT INTO T VALUES (?, ?, ?)").unwrap();
-            cutter.allowed.store(allowed, Ordering::SeqCst);
-            let text = "v".repeat(200);
-            let result = stmt.execute_many((0..ROWS).map(|n| (case, n, &text[..])));
-            cutter.allowed.store(0, Ordering::SeqCst);
-            drop(stmt);
-            let broken = cut.is_broken();
-            drop(cut);
-            thread::sleep(Duration::from_millis(60));
-            let sql = "SELECT COUNT(*) FROM T WHERE CASO = ?";
-            let saved: i64 = conn.prepare(sql).unwrap().query((case,)).unwrap().next().unwrap().get(0).unwrap();
-            assert!(saved == 0 || saved == i64::from(ROWS), "pedido {allowed}, entregue={deliver}: {saved} linhas");
+    // Grava um lote com `allowed` bytes de pedido; devolve o resultado e onde terminou cada pedido.
+    let mut batch = |allowed: i64| {
+        case += 1;
+        let cutter = Cutter::new();
+        let mut cut = Connection::connect(&db.url_through(&cutter.address, "socket_timeout=10")).unwrap();
+        let mut stmt = cut.prepare("INSERT INTO T VALUES (?, ?, ?)").unwrap();
+        cutter.answered.lock().unwrap().clear();
+        cutter.left.store(allowed, Ordering::SeqCst);
+        let text = "v".repeat(200);
+        let result = stmt.execute_many((0..ROWS).map(|n| (case, n, &text[..])));
+        let mut ends: Vec<i64> = cutter.answered.lock().unwrap().iter().map(|left| allowed - left).collect();
+        ends.dedup();
+        cutter.left.store(0, Ordering::SeqCst);
+        drop(stmt);
+        let broken = cut.is_broken();
+        drop(cut);
+        thread::sleep(Duration::from_millis(60));
+        let sql = "SELECT COUNT(*) FROM T WHERE CASO = ?";
+        let saved: i64 = conn.prepare(sql).unwrap().query((case,)).unwrap().next().unwrap().get(0).unwrap();
+        assert!(saved == 0 || saved == i64::from(ROWS), "{allowed} bytes: {saved} linhas");
+        (result.map(|_| ()), broken, saved != 0, ends)
+    };
+    let (whole, broken, saved, ends) = batch(i64::MAX);
+    whole.unwrap();
+    assert!(!broken && saved && ends.len() >= 3, "abrir, executar e confirmar: {ends:?}");
+
+    let mut outcomes = Vec::new();
+    let mut previous = 0;
+    for end in ends {
+        for allowed in [(previous + end) / 2, end - 1, end] {
+            let (result, broken, saved, _) = batch(allowed);
             let Err(e) = result else {
-                assert_eq!(saved, i64::from(ROWS));
-                break;
+                assert!(saved, "{allowed} bytes: confirmou o que nao gravou");
+                continue;
             };
-            assert!(broken, "pedido {allowed}, entregue={deliver}: {e:?}");
-            assert_eq!(e.transaction, BatchTransaction::Unknown, "pedido {allowed}, entregue={deliver}: {e:?}");
-            outcomes.push((e.phase, saved != 0));
+            assert!(broken, "{allowed} bytes: {e:?}");
+            assert_eq!(e.transaction, BatchTransaction::Unknown, "{allowed} bytes: {e:?}");
+            outcomes.push((allowed, e.phase, saved));
         }
-        eprintln!("queda, pedido entregue={deliver}: {outcomes:?}");
-        assert!(outcomes.len() >= 2, "o lote inteiro coube num pedido: nada foi cortado no meio");
-        // Gravado sem o driver saber: so quando o commit chegou e a resposta se perdeu.
-        assert_eq!(outcomes.iter().filter(|(_, saved)| *saved).count(), usize::from(deliver), "{outcomes:?}");
-        assert!(outcomes.iter().all(|(phase, saved)| !saved || *phase == BatchPhase::Finish), "{outcomes:?}");
+        previous = end;
     }
+    eprintln!("queda: {outcomes:?}");
+    for phase in [BatchPhase::Execute, BatchPhase::Finish] {
+        assert!(outcomes.iter().any(|(_, p, saved)| *p == phase && !saved), "nada foi cortado em {phase:?}: {outcomes:?}");
+    }
+    // Gravado sem o driver saber: so quando o commit chegou e a resposta se perdeu.
+    let unknown: Vec<_> = outcomes.iter().filter(|(_, _, saved)| *saved).collect();
+    assert!(matches!(unknown[..], [(_, BatchPhase::Finish, _)]), "{outcomes:?}");
 }

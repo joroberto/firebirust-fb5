@@ -8,6 +8,7 @@ use crate::wireprotocol::{BUFFER_LEN, WireProtocol};
 use crate::wireprotocol::fluxo_de_fio::{
     allocate_request, gds_error, prepare_request, response, response_buf, u32b, xdr,
 };
+use crate::worker::{Call, Handle};
 use crate::*;
 use std::future::Future;
 use std::net::TcpListener;
@@ -67,6 +68,12 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
 /// Uma cutucada so, sem esperar.
 fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
     Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
+}
+/// Ocupa a thread da conexao: o pedido seguinte, mesmo sem ir ao servidor, espera na fila.
+fn keep_busy(handle: &Handle) -> Call<()> {
+    let mut busy = handle.call(|_| thread::sleep(Duration::from_millis(40)));
+    assert!(poll_once(&mut busy).is_pending());
+    busy
 }
 fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
     let started = Instant::now();
@@ -273,9 +280,11 @@ fn an_abandoned_prepare_is_cleaned_up_before_the_next_command() {
 #[test]
 fn a_ready_result_nobody_took_is_cleaned_up_before_the_next_command() {
     let mut steps = prepared(true, ISC_INFO_SQL_STMT_SELECT);
+    steps.insert(3, Step::Pause(Duration::from_millis(30)));
     steps.extend([Step::Expect(join(&[free(2), end(OP_ROLLBACK)])), Step::Send(ok(2))]);
     steps.extend([
         Step::Skip,
+        Step::Pause(Duration::from_millis(30)),
         Step::Send(response(TRANS as u32, &[])),
         Step::Expect(end(OP_ROLLBACK)),
         Step::Send(ok(1)),
@@ -615,6 +624,7 @@ fn an_error_nobody_saw_is_told_by_the_next_commit() {
         assert!(!conn.is_broken());
     };
     let lose = |conn: &mut ConnectionAsync, wait: u64| {
+        let handle = conn.handle.clone();
         let mut stmt = block_on(conn.prepare(SQL)).unwrap();
         let mut query = stmt.query(());
         assert!(poll_once(&mut query).is_pending());
@@ -624,8 +634,10 @@ fn an_error_nobody_saw_is_told_by_the_next_commit() {
         let refused = block_on(stmt.query_each((), |_| Ok(ControlFlow::Continue(())))).unwrap_err();
         assert!(refused.to_string().starts_with("um comando largado falhou nesta transacao"), "{refused}");
         // nem ela, largada, muda o erro a contar
+        let busy = keep_busy(&handle);
         let mut query = stmt.query(());
         assert!(poll_once(&mut query).is_pending());
+        block_on(busy).unwrap();
         thread::sleep(Duration::from_millis(20));
     };
 
@@ -687,6 +699,7 @@ fn an_error_nobody_saw_is_told_by_the_next_commit() {
         drop(sent);
         // o commit que traria o erro, tambem largado, com outro ja na fila: ninguem viu ainda
         {
+            let _busy = keep_busy(&conn.handle);
             let (mut commit, mut other) = (conn.commit(), conn.commit());
             assert!(poll_once(&mut commit).is_pending());
             assert!(poll_once(&mut other).is_pending());
@@ -708,7 +721,8 @@ fn an_error_nobody_saw_is_told_by_the_next_commit() {
 /// Conexao caida: a transacao acabou com ela, e o erro e o da conexao.
 #[test]
 fn a_dead_connection_is_not_reported_as_an_open_transaction() {
-    let server = FakeServer::new(vec![Step::Expect(immediate(TRANS, "A")), Step::Hangup]);
+    let server =
+        FakeServer::new(vec![Step::Expect(immediate(TRANS, "A")), Step::Pause(Duration::from_millis(40)), Step::Hangup]);
     let mut conn = connect_with_pending_work(&server);
     let mut sent = conn.execute_batch("A");
     assert!(poll_once(&mut sent).is_pending());
@@ -733,9 +747,8 @@ fn the_next_commit_only_tells_an_error_nobody_saw() {
     ]);
     let mut conn = connect_with_pending_work(&server);
     assert!(block_on(conn.execute_batch("A")).is_err());
-    let mut other = conn.handle.call(|_| ());
-    assert!(poll_once(&mut other).is_pending());
-    thread::sleep(Duration::from_millis(50));
+    let other = keep_busy(&conn.handle);
+    thread::sleep(Duration::from_millis(80));
     drop(other);
     block_on(conn.commit()).unwrap();
     drop(conn);
@@ -1130,10 +1143,10 @@ fn an_abandoned_get_gives_its_slot_back() {
     assert_eq!(opened.load(Ordering::SeqCst), 1);
     returned(&pool);
     // o mesmo com a abertura pronta e nunca retirada
-    let (pool, opened) = pool_with(PoolOptions::new().max_size(1), Duration::ZERO, |_| Vec::new());
+    let (pool, opened) = pool_with(PoolOptions::new().max_size(1), Duration::from_millis(40), |_| Vec::new());
     let mut opening = pool.get();
     assert!(poll_once(&mut opening).is_pending());
-    thread::sleep(Duration::from_millis(60));
+    thread::sleep(Duration::from_millis(120));
     drop(opening);
     drop(block_on(pool.get()).unwrap());
     assert_eq!(opened.load(Ordering::SeqCst), 1);
