@@ -244,7 +244,8 @@ impl StatementState {
     fn query_inner(&mut self, conn: &Connection, params: Result<Vec<BoundParam>, Error>) -> Result<Rows, Error> {
         self.last_affected = None;
         let params = params?;
-        if should_autocommit(self.autocommit, self.explicit_trans) {
+        let autocommit = should_autocommit(self.autocommit, self.explicit_trans);
+        if autocommit {
             conn.join_pending_work()?;
         }
         let mut rows: VecDeque<Vec<CellValue>> = VecDeque::new();
@@ -269,7 +270,7 @@ impl StatementState {
                 self.rows_per_fetch,
             )?;
             let cursor = OpenCursor { conn, stmt_handle: self.stmt_handle };
-            let mut batch = conn._read_rows(trans, &self.xsqlda, usize::MAX)?.complete()?;
+            let mut batch = conn.executed(autocommit, conn._read_rows(trans, &self.xsqlda, usize::MAX))?.complete()?;
             loop {
                 let before = rows.len();
                 pending.extend(batch.pending.iter().map(|(row, column)| (before + row, *column)));
@@ -286,7 +287,7 @@ impl StatementState {
             self.resolve_blobs(conn, &mut rows, &pending, trans)?;
             self.last_affected = Some(rows.len());
             // Autocommit na transacao padrao: fim da leitura encerra a transacao.
-            if should_autocommit(self.autocommit, self.explicit_trans) {
+            if autocommit {
                 cursor.close_and_commit()?;
             } else {
                 drop(cursor);
@@ -294,27 +295,18 @@ impl StatementState {
         } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
             // EXECUTE PROCEDURE com saida e DML ... RETURNING: uma linha so, por op_execute2.
             self.describe_output()?;
-            let answer = conn.executed(conn._execute_singleton(
-                trans,
-                self.stmt_handle,
-                &params,
-                &self.blr,
-                &self.xsqlda,
-            ))?;
+            let answer = conn._execute_singleton(trans, self.stmt_handle, &params, &self.blr, &self.xsqlda);
+            let answer = conn.executed(autocommit, answer)?;
             rows.extend(answer.rows);
             self.resolve_blobs(conn, &mut rows, &answer.pending, trans)?;
             self.last_affected = Some(rows.len());
-            if should_autocommit(self.autocommit, self.explicit_trans) {
+            if autocommit {
                 conn.finish_autocommit()?;
             }
         } else {
-            self.last_affected = conn.executed(conn._execute_statement(
-                trans,
-                self.stmt_handle,
-                self.stmt_type,
-                &params,
-            ))?;
-            if should_autocommit(self.autocommit, self.explicit_trans) {
+            let answer = conn._execute_statement(trans, self.stmt_handle, self.stmt_type, &params);
+            self.last_affected = conn.executed(autocommit, answer)?;
+            if autocommit {
                 conn.finish_autocommit()?;
             }
         }

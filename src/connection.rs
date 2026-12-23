@@ -49,7 +49,7 @@ pub struct Connection {
     held: std::cell::Cell<bool>,
     /// Ligado pela versao assincrona quando largam a operacao em curso.
     interrupted: std::cell::RefCell<Arc<AtomicBool>>,
-    /// O comando em curso, com autocommit, executou sobre o trabalho por confirmar de outro.
+    /// O comando em curso, com autocommit, pode ter gravado sobre o trabalho por confirmar de outro.
     joined: std::cell::Cell<bool>,
     conn_params: ConnParams,
     conn_options: HashMap<String, String>,
@@ -161,25 +161,21 @@ impl Connection {
         Ok(())
     }
 
-    /// Fim de um statement com autocommit na transacao padrao: confirma e encerra, exceto se for
-    /// o snapshot mantido.
     /// Um comando com autocommit vai entrar na transacao padrao. Sobre o trabalho por confirmar de
     /// outro nao da para desfazer so este: largado, ou nem e enviado, ou vai ate o fim e confirma os
-    /// dois, como faria sem ser largado.
+    /// dois, como faria sem ser largado. O snapshot mantido so le: pode ser largado a qualquer hora.
     pub(crate) fn join_pending_work(&self) -> Result<(), Error> {
-        if self.dirty.get() {
+        if self.dirty.get() && !self.held.get() {
             self.check_interrupt()?;
             self.interrupted.take();
-            self.joined.set(true);
         }
         Ok(())
     }
 
-    /// `result` da execucao: recusada pelo servidor, nada do comando ficou na transacao.
-    pub(crate) fn executed<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
-        if matches!(result, Err(Error::FirebirdError(_))) {
-            self.joined.set(false);
-        }
+    /// `result` da execucao (com linhas, ate a primeira) de um comando. So aceito pelo servidor ele
+    /// pode ter gravado algo que o autocommit ainda vai confirmar.
+    pub(crate) fn executed<T>(&self, autocommit: bool, result: Result<T, Error>) -> Result<T, Error> {
+        self.joined.set(autocommit && result.is_ok() && self.dirty.get() && !self.held.get());
         result
     }
 
@@ -201,6 +197,8 @@ impl Connection {
         }
     }
 
+    /// Fim de um statement com autocommit na transacao padrao: confirma e encerra, exceto se for
+    /// o snapshot mantido.
     pub(crate) fn finish_autocommit(&self) -> Result<(), Error> {
         if self.held.get() {
             return Ok(());
@@ -324,7 +322,7 @@ impl Connection {
         if trans.is_some() {
             return executed;
         }
-        let executed = self.executed(executed);
+        let executed = self.executed(true, executed);
         // Commit recusado: sem o rollback, o que foi gravado iria no commit do proximo comando.
         let ended = executed.and_then(|_| self.finish_autocommit());
         if ended.is_err() {

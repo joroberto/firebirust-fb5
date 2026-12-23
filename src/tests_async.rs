@@ -655,6 +655,73 @@ fn a_refused_commit_nobody_saw_ends_the_connection() {
     server.verify();
 }
 
+/// Resultado que ninguem viu, mas que nao deixou nada por confirmar: a conexao segue boa, com o
+/// trabalho anterior ou o snapshot mantido. Com erro no meio das linhas nao da para saber.
+#[test]
+fn a_lost_result_only_ends_the_connection_when_something_may_be_pending() {
+    let refused = || response(0, &crate::wireprotocol::fluxo_de_fio::gds_error());
+    let lose = |conn: &mut ConnectionAsync| {
+        let mut stmt = block_on(conn.prepare(SQL)).unwrap();
+        let mut query = stmt.query(());
+        assert!(poll_once(&mut query).is_pending());
+        thread::sleep(Duration::from_millis(100));
+        drop(query);
+    };
+    // recusada na execucao, antes de abrir o cursor, e na primeira linha (trava ocupada)
+    for (answer, freed) in [([refused(), refused()], vec![free(2)]), ([ok(1), refused()], vec![free(1), free(2)])] {
+        let mut steps = prepared(false, ISC_INFO_SQL_STMT_SELECT);
+        let responses = freed.len() + 1;
+        steps.extend([
+            Step::Skip,
+            Step::Send(join(&answer)),
+            Step::Expect(join(&[freed, vec![end(OP_COMMIT)]].concat())),
+            Step::Send(ok(responses)),
+        ]);
+        let server = FakeServer::new(steps);
+        let mut conn = connect_with_pending_work(&server);
+        lose(&mut conn);
+        block_on(conn.commit()).unwrap();
+        drop(conn);
+        server.verify();
+    }
+
+    // leitura completa num snapshot mantido
+    let mut steps = vec![Step::Skip, Step::Send(response(TRANS as u32, &[]))];
+    steps.extend(prepared(false, ISC_INFO_SQL_STMT_SELECT));
+    steps.extend([
+        Step::Skip,
+        Step::Send(join(&[ok(1), rows(0..2, false)])),
+        Step::Expect(join(&[free(1), free(2), end(OP_COMMIT)])),
+        Step::Send(ok(3)),
+    ]);
+    let server = FakeServer::new(steps);
+    let mut conn = connect(&server);
+    block_on(conn.hold_snapshot()).unwrap();
+    block_on(conn.handle.call(|worker| worker.conn.mark_dirty())).unwrap();
+    lose(&mut conn);
+    block_on(conn.commit()).unwrap();
+    drop(conn);
+    server.verify();
+
+    // erro no 2o lote: uma procedure selecionavel pode ter gravado
+    let mut steps = prepared(false, ISC_INFO_SQL_STMT_SELECT);
+    steps.extend([
+        Step::Skip,
+        Step::Send(join(&[ok(1), rows(0..2, true)])),
+        Step::Skip,
+        Step::Send(refused()),
+        Step::Expect(free(1)),
+        Step::Closed,
+    ]);
+    let server = FakeServer::new(steps);
+    let mut conn = connect_with_pending_work(&server);
+    lose(&mut conn);
+    assert!(block_on(conn.commit()).is_err());
+    assert!(conn.is_broken());
+    drop(conn);
+    server.verify();
+}
+
 /// `panic` na funcao de `query_each`: como na sincrona, chega a quem chamou, a transacao e desfeita
 /// e a conexao segue boa.
 #[test]
