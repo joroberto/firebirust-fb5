@@ -2,6 +2,7 @@
 //! antes de soltar a resposta. Pedido diferente, adiantado (antes da resposta que ele deveria
 //! esperar) ou a mais reprova o teste em [`FakeServer::verify`].
 
+use crate::wirechannel::WireChannel;
 use crate::wireprotocol::WireProtocol;
 use crate::wireprotocol::fluxo_de_fio::u32b;
 use crate::conn_params::ConnParams;
@@ -25,6 +26,8 @@ pub(crate) enum Step {
     Send(Vec<u8>),
     /// Um byte por vez: o cliente ve a resposta partida em todos os pontos possiveis.
     SendByteByByte(Vec<u8>),
+    /// Fica calado por este tempo.
+    Pause(Duration),
     /// Derruba a conexao.
     Hangup,
 }
@@ -56,6 +59,10 @@ impl FakeServer {
     pub(crate) fn wire(&self) -> WireProtocol {
         let (params, options) = self.target();
         WireProtocol::new(&params, &options).unwrap()
+    }
+
+    pub(crate) fn channel(&self, socket_timeout: Duration) -> WireChannel {
+        WireChannel::new("127.0.0.1", self.port, None, Some(socket_timeout)).unwrap()
     }
 
     /// Conexao "ja aberta" no protocolo 17 com respostas adiadas (lazy), como no Firebird 5.
@@ -121,6 +128,7 @@ fn run(mut stream: TcpStream, steps: Vec<Step>) -> Result<(), String> {
                     thread::sleep(Duration::from_millis(1));
                 }
             }
+            Step::Pause(time) => thread::sleep(*time),
             Step::Hangup => return Ok(()),
         }
     }

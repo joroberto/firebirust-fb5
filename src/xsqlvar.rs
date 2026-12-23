@@ -24,7 +24,6 @@ use super::cellvalue::CellValue;
 use super::decfloat;
 use super::error::ValueError;
 use super::*;
-use maplit::hashmap;
 use rust_decimal;
 
 pub(crate) struct XSQLVar {
@@ -85,37 +84,19 @@ impl XSQLVar {
     }
 
     pub fn io_length(&self) -> isize {
-        if self.sqltype == SQL_TYPE_TEXT {
-            self.sqllen as isize
-        } else {
-            let map = hashmap! {
-                SQL_TYPE_TEXT=>         -1,
-                SQL_TYPE_VARYING=>      -1,
-                SQL_TYPE_SHORT=>        4,
-                SQL_TYPE_LONG=>         4,
-                SQL_TYPE_FLOAT=>        4,
-                SQL_TYPE_TIME=>         4,
-                SQL_TYPE_DATE=>         4,
-                SQL_TYPE_DOUBLE=>       8,
-                SQL_TYPE_TIMESTAMP=>    8,
-                SQL_TYPE_BLOB=>         8,
-                SQL_TYPE_ARRAY=>        8,
-                SQL_TYPE_QUAD=>         8,
-                SQL_TYPE_INT64=>        8,
-                SQL_TYPE_INT128=>       16,
-                SQL_TYPE_TIMESTAMP_TZ=> 12,
-                SQL_TYPE_TIME_TZ=>      8,
-                SQL_TYPE_TIMESTAMP_TZ_EX=> 12,  // Same size as TIMESTAMP_TZ
-                SQL_TYPE_TIME_TZ_EX=>   8,      // Same size as TIME_TZ
-                SQL_TYPE_DEC64=>        8,
-                SQL_TYPE_DEC128=>       16,
-                SQL_TYPE_DEC_FIXED=>    16,
-                SQL_TYPE_BOOLEAN=>      1,
-                SQL_TYPE_D_FLOAT=>      8,
-                SQL_TYPE_NULL=>         0,
-            };
-            // Tipo fora da tabela nao chega aqui: o describe o recusa (`is_supported_type`).
-            map.get(&self.sqltype).copied().unwrap_or(0)
+        match self.sqltype {
+            SQL_TYPE_TEXT => self.sqllen as isize,
+            SQL_TYPE_VARYING => -1,
+            SQL_TYPE_SHORT | SQL_TYPE_LONG | SQL_TYPE_FLOAT | SQL_TYPE_TIME | SQL_TYPE_DATE => 4,
+            SQL_TYPE_DOUBLE | SQL_TYPE_D_FLOAT | SQL_TYPE_TIMESTAMP | SQL_TYPE_BLOB
+            | SQL_TYPE_ARRAY | SQL_TYPE_QUAD | SQL_TYPE_INT64 | SQL_TYPE_TIME_TZ
+            | SQL_TYPE_TIME_TZ_EX | SQL_TYPE_DEC64 => 8,
+            SQL_TYPE_TIMESTAMP_TZ | SQL_TYPE_TIMESTAMP_TZ_EX => 12,
+            SQL_TYPE_INT128 | SQL_TYPE_DEC128 | SQL_TYPE_DEC_FIXED => 16,
+            SQL_TYPE_BOOLEAN => 1,
+            // SQL_TYPE_NULL nao ocupa nada; tipo desconhecido nao chega aqui: o describe o
+            // recusa (`is_supported_type`).
+            _ => 0,
         }
     }
 
@@ -212,6 +193,31 @@ mod tests {
         x.sqlscale = scale;
         x.sqllen = 8;
         x
+    }
+
+    /// Tamanho no fio de cada tipo: `CHAR` e o declarado; -1 = vem com o proprio tamanho.
+    #[test]
+    fn io_length_of_every_type() {
+        let mut expected = std::collections::BTreeMap::new();
+        for (types, length) in [
+            (vec![SQL_TYPE_TEXT], 37),
+            (vec![SQL_TYPE_VARYING], -1),
+            (vec![SQL_TYPE_SHORT, SQL_TYPE_LONG, SQL_TYPE_FLOAT, SQL_TYPE_TIME, SQL_TYPE_DATE], 4),
+            (vec![SQL_TYPE_DOUBLE, SQL_TYPE_D_FLOAT, SQL_TYPE_TIMESTAMP, SQL_TYPE_BLOB, SQL_TYPE_ARRAY], 8),
+            (vec![SQL_TYPE_QUAD, SQL_TYPE_INT64, SQL_TYPE_TIME_TZ, SQL_TYPE_TIME_TZ_EX, SQL_TYPE_DEC64], 8),
+            (vec![SQL_TYPE_TIMESTAMP_TZ, SQL_TYPE_TIMESTAMP_TZ_EX], 12),
+            (vec![SQL_TYPE_INT128, SQL_TYPE_DEC128, SQL_TYPE_DEC_FIXED], 16),
+            (vec![SQL_TYPE_BOOLEAN], 1),
+            (vec![SQL_TYPE_NULL], 0),
+        ] {
+            expected.extend(types.into_iter().map(|t| (t, length)));
+        }
+        for sqltype in 0..=33_000 {
+            let mut x = column(sqltype, 0);
+            x.sqllen = 37;
+            assert_eq!(x.is_supported_type(), expected.contains_key(&sqltype), "{sqltype}");
+            assert_eq!(x.io_length(), expected.get(&sqltype).copied().unwrap_or(0), "{sqltype}");
+        }
     }
 
     #[test]

@@ -39,6 +39,9 @@ const BUFFER_LEN: u32 = 8192;
 const MAX_CHAR_LENGTH: usize = 32767;
 const BLOB_SEGMENT_SIZE: usize = 32000;
 
+/// Buffer de saida que cresceu alem disto por causa de um valor grande devolve a memoria.
+const WRITE_BUFFER_KEEP: usize = 256 * 1024;
+
 macro_rules! debug_print {
     //    ($( $args:expr ),*) => { println!( $( $args ),* ); }
     ($( $args:expr ),*) => {};
@@ -377,21 +380,21 @@ impl WireProtocol {
     }
 
     fn pack_u32(&mut self, n: u32) -> () {
-        self.write_buf.write(&n.to_be_bytes()).unwrap();
+        self.write_buf.extend_from_slice(&n.to_be_bytes());
     }
 
     fn pack_bytes(&mut self, b: &[u8]) -> () {
-        self.write_buf.write(&utils::xdr_bytes(b)).unwrap();
+        self.pack_u32(b.len() as u32);
+        self.write_buf.extend_from_slice(b);
+        self.append_bytes(&[0; 3][..(4 - b.len() % 4) % 4]);
     }
 
     fn pack_str(&mut self, s: &str) -> () {
-        self.write_buf
-            .write(&utils::xdr_bytes(s.as_bytes()))
-            .unwrap();
+        self.pack_bytes(s.as_bytes());
     }
 
     fn append_bytes(&mut self, b: &[u8]) -> () {
-        self.write_buf.write(b).unwrap();
+        self.write_buf.extend_from_slice(b);
     }
 
     fn uid(
@@ -438,6 +441,7 @@ impl WireProtocol {
             .and_then(|_| self.channel.flush());
         // Falhou ou nao, o que estava no buffer de saida nao vale mais.
         self.write_buf.clear();
+        self.write_buf.shrink_to(WRITE_BUFFER_KEEP);
         result
     }
 
@@ -451,13 +455,15 @@ impl WireProtocol {
     }
 
     fn suspend_buffer(&mut self) -> Vec<u8> {
-        let mut v: Vec<u8> = Vec::new();
-        v.append(&mut self.write_buf);
-        v
+        std::mem::take(&mut self.write_buf)
     }
 
-    fn resume_buffer(&mut self, buf: &Vec<u8>) -> () {
-        self.write_buf.write(buf).unwrap();
+    fn resume_buffer(&mut self, buf: Vec<u8>) {
+        self.write_buf = buf;
+    }
+
+    fn read_u32(&mut self) -> Result<u32, Error> {
+        Ok(utils::bytes_to_buint32(self.channel.view(4)?))
     }
 
     fn recv_packets(&mut self, n: usize) -> Result<Vec<u8>, Error> {
@@ -465,15 +471,7 @@ impl WireProtocol {
     }
 
     fn recv_packets_alignment(&mut self, n: usize) -> Result<Vec<u8>, Error> {
-        let mut padding = n % 4;
-        if padding > 0 {
-            padding = 4 - padding;
-        }
-        let v = self.channel.read(n)?;
-        if padding > 0 {
-            self.channel.read(padding)?;
-        }
-        Ok(v)
+        self.channel.view_aligned(n).map(<[u8]>::to_vec)
     }
 
     fn parse_status_vector(&mut self) -> Result<(HashSet<u32>, i32, String), Error> {
@@ -486,11 +484,11 @@ impl WireProtocol {
         // manter o fluxo alinhado, mas nao viram erro, mensagem nem codigo SQL.
         let mut in_warning = false;
 
-        let mut n = utils::bytes_to_buint32(&self.recv_packets(4)?);
+        let mut n = self.read_u32()?;
         while n != ISC_ARG_END {
             match n {
                 ISC_ARG_GDS => {
-                    gds_code = utils::bytes_to_buint32(&self.recv_packets(4)?);
+                    gds_code = self.read_u32()?;
                     if gds_code != 0 {
                         in_warning = false;
                         gds_codes.insert(gds_code);
@@ -500,14 +498,14 @@ impl WireProtocol {
                 }
                 ISC_ARG_WARNING => {
                     // Mesmo formato do isc_arg_gds (codigo de 4 bytes).
-                    let code = utils::bytes_to_buint32(&self.recv_packets(4)?);
+                    let code = self.read_u32()?;
                     if code != 0 {
                         in_warning = true;
                         num_arg = 0;
                     }
                 }
                 ISC_ARG_NUMBER => {
-                    let num = utils::bytes_to_buint32(&self.recv_packets(4)?);
+                    let num = self.read_u32()?;
                     num_arg += 1;
                     if !in_warning {
                         if gds_code == 335544436 {
@@ -518,9 +516,9 @@ impl WireProtocol {
                     }
                 }
                 ISC_ARG_STRING => {
-                    let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+                    let nbytes = self.read_u32()? as usize;
                     let nbytes = self.bounded(nbytes, MAX_TEXT)?;
-                    let s = utils::bytes_to_str(&self.recv_packets_alignment(nbytes)?);
+                    let s = utils::bytes_to_str(self.channel.view_aligned(nbytes)?);
                     num_arg += 1;
                     if !in_warning {
                         let place_folder = format!("@{}", num_arg);
@@ -528,15 +526,15 @@ impl WireProtocol {
                     }
                 }
                 ISC_ARG_INTERPRETED => {
-                    let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+                    let nbytes = self.read_u32()? as usize;
                     let nbytes = self.bounded(nbytes, MAX_TEXT)?;
-                    let s = utils::bytes_to_str(&self.recv_packets_alignment(nbytes)?);
+                    let s = utils::bytes_to_str(self.channel.view_aligned(nbytes)?);
                     if !in_warning {
                         message.push_str(&s);
                     }
                 }
                 ISC_ARG_SQL_STATE => {
-                    let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+                    let nbytes = self.read_u32()? as usize;
                     let nbytes = self.bounded(nbytes, MAX_TEXT)?;
                     self.recv_packets_alignment(nbytes)?; // skip status code
                 }
@@ -552,16 +550,16 @@ impl WireProtocol {
                 }
             }
 
-            n = utils::bytes_to_buint32(&self.recv_packets(4)?);
+            n = self.read_u32()?;
         }
 
         Ok((gds_codes, sql_code, message))
     }
 
     pub(crate) fn parse_op_response(&mut self) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
-        let h: i32 = utils::bytes_to_buint32(&self.recv_packets(4)?) as i32;
+        let h: i32 = self.read_u32()? as i32;
         let oid: Vec<u8> = self.recv_packets(8)?;
-        let nbytes = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+        let nbytes = self.read_u32()? as usize;
         let nbytes = self.bounded(nbytes, MAX_RESPONSE_BUF)?;
         let buf: Vec<u8> = self.recv_packets_alignment(nbytes)?;
 
@@ -582,9 +580,9 @@ impl WireProtocol {
         client_public: &BigInt,
         client_secret: &BigInt,
     ) -> Result<(), Error> {
-        let mut opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
+        let mut opcode = self.read_u32()?;
         while opcode == OP_DUMMY {
-            opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
+            opcode = self.read_u32()?;
         }
 
         if opcode == OP_REJECT {
@@ -597,29 +595,29 @@ impl WireProtocol {
 
         self.recv_packets(3)?;
         self.protocol_version = self.recv_packets(1)?[0] as i32;
-        self.accept_architecture = utils::bytes_to_buint32(&self.recv_packets(4)?) as i32;
-        self.accept_type = utils::bytes_to_buint32(&self.recv_packets(4)?);
+        self.accept_architecture = self.read_u32()? as i32;
+        self.accept_type = self.read_u32()?;
 
         if !(opcode == OP_COND_ACCEPT || opcode == OP_ACCEPT_DATA) {
             return Err(protocol_error("operacao inesperada no aceite da conexao"));
         }
 
-        let mut ln: usize = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+        let mut ln: usize = self.read_u32()? as usize;
         ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
         let mut data = self.recv_packets_alignment(ln)?;
 
-        ln = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+        ln = self.read_u32()? as usize;
         ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
         self.accept_plugin_name =
             String::from_utf8_lossy(&self.recv_packets_alignment(ln)?).to_string();
 
         // is_authenticated == 0
-        if utils::bytes_to_buint32(&self.recv_packets(4)?) != 0 {
+        if self.read_u32()? != 0 {
             return Err(protocol_error("servidor respondeu ja autenticado"));
         }
 
         // skip keys
-        ln = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+        ln = self.read_u32()? as usize;
         ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
         self.recv_packets_alignment(ln)?;
 
@@ -637,9 +635,9 @@ impl WireProtocol {
 
         if data.len() == 0 {
             self.op_cont_auth(&utils::big_int_to_bytes(client_public))?;
-            let mut reply = utils::bytes_to_buint32(&self.recv_packets(4)?);
+            let mut reply = self.read_u32()?;
             while reply == OP_DUMMY {
-                reply = utils::bytes_to_buint32(&self.recv_packets(4)?);
+                reply = self.read_u32()?;
             }
             if reply == OP_RESPONSE {
                 // Recusa do servidor (usuario inexistente, plugin nao aceito): erro dele.
@@ -664,7 +662,7 @@ impl WireProtocol {
             self.recv_packets_alignment(ln)?; // plugin_name_list
 
             // skip keys
-            ln = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
+            ln = self.read_u32()? as usize;
         ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
             self.recv_packets_alignment(ln)?;
         }
@@ -826,7 +824,7 @@ impl WireProtocol {
         // O buffer de saida suspenso volta SEMPRE, inclusive em erro.
         let saved = self.suspend_buffer();
         let result = self.read_blob(blob_id, trans_handle);
-        self.resume_buffer(&saved);
+        self.resume_buffer(saved);
         result
     }
 
@@ -1472,50 +1470,12 @@ impl WireProtocol {
             )));
         }
 
-        let mut status = utils::bytes_to_buint32(&self.recv_packets(4)?);
-        let mut count = utils::bytes_to_buint32(&self.recv_packets(4)?);
+        let mut status = self.read_u32()?;
+        let mut count = self.read_u32()?;
         let mut rows: Vec<Vec<CellValue>> = Vec::new();
-        let xsqlda_len = xsqlda.len();
-
+        let mut nulls = Vec::new();
         while count > 0 {
-            let mut n = xsqlda_len / 8;
-            if xsqlda_len % 8 != 0 {
-                n += 1;
-            }
-            // Read null bitmap bytes directly instead of u128 to support >128 columns
-            let null_bytes = self.recv_packets_alignment(n)?;
-
-            let mut row: Vec<CellValue> = Vec::with_capacity(xsqlda_len);
-            for (i, x) in xsqlda.iter().enumerate() {
-                // Check null bit in the byte array
-                let byte_index = i / 8;
-                let bit_index = i % 8;
-                let is_null = if byte_index < null_bytes.len() {
-                    (null_bytes[byte_index] & (1u8 << bit_index)) != 0
-                } else {
-                    false
-                };
-                if is_null {
-                    row.push(CellValue::Null)
-                } else {
-                    let ln = if x.io_length() < 0 {
-                        let n = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
-                        // VARCHAR nunca passa do tamanho declarado no describe.
-                        self.bounded(n, x.sqllen as usize)?
-                    } else {
-                        x.io_length() as usize
-                    };
-                    let raw_value = self.recv_packets_alignment(ln)?;
-                    match x.value(&raw_value) {
-                        Ok(v) => row.push(v),
-                        Err(e) => {
-                            // O resto da linha e das seguintes ficou no fio.
-                            self.channel.mark_failed();
-                            return Err(e.into());
-                        }
-                    }
-                }
-            }
+            let row = self.read_row(xsqlda, &mut nulls)?;
             rows.push(row);
             // Cada linha traz o proprio cabecalho: nunca descartar o opcode. Um op_response de
             // erro no meio do fetch (cursor abortado) era lido como "status 0, sem linhas" e
@@ -1534,8 +1494,8 @@ impl WireProtocol {
                     return Err(protocol_error("opcode inesperado entre linhas do fetch"));
                 }
             }
-            status = utils::bytes_to_buint32(&self.recv_packets(4)?);
-            count = utils::bytes_to_buint32(&self.recv_packets(4)?);
+            status = self.read_u32()?;
+            count = self.read_u32()?;
         }
 
         Ok((rows, status != 100))
@@ -1709,17 +1669,17 @@ impl WireProtocol {
             Ok(opcode_bytes) => {
                 let mut opcode = utils::bytes_to_buint32(&opcode_bytes);
                 while opcode == OP_DUMMY {
-                    opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
+                    opcode = self.read_u32()?;
                 }
 
                 if opcode == OP_EVENT {
                     // Parse event response
-                    let _db_handle = utils::bytes_to_buint32(&self.recv_packets(4)?);
-                    let buf_len = utils::bytes_to_buint32(&self.recv_packets(4)?);
+                    let _db_handle = self.read_u32()?;
+                    let buf_len = self.read_u32()?;
                     let result_buffer = self.recv_packets_alignment(buf_len as usize)?;
-                    let _ast = utils::bytes_to_buint32(&self.recv_packets(4)?);
-                    let _arg = utils::bytes_to_buint32(&self.recv_packets(4)?);
-                    let _event_id = utils::bytes_to_buint32(&self.recv_packets(4)?);
+                    let _ast = self.read_u32()?;
+                    let _arg = self.read_u32()?;
+                    let _event_id = self.read_u32()?;
                     Ok(Some(result_buffer))
                 } else if opcode == OP_RESPONSE {
                     // May be an error or other response
@@ -1748,9 +1708,9 @@ impl WireProtocol {
 
     /// Proximo opcode de resposta, pulando keepalives (`OP_DUMMY`).
     fn next_opcode(&mut self) -> Result<u32, Error> {
-        let mut opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
+        let mut opcode = self.read_u32()?;
         while opcode == OP_DUMMY {
-            opcode = utils::bytes_to_buint32(&self.recv_packets(4)?);
+            opcode = self.read_u32()?;
         }
         Ok(opcode)
     }
@@ -1818,10 +1778,40 @@ impl WireProtocol {
         }
     }
 
+    /// Uma linha no formato do fio: mapa de nulos (um bit por coluna, sem teto de colunas) e so os
+    /// valores nao nulos. Cada valor e lido direto do buffer do canal. `nulls` e reaproveitado
+    /// entre linhas.
+    fn read_row(&mut self, xsqlda: &[XSQLVar], nulls: &mut Vec<u8>) -> Result<Vec<CellValue>, Error> {
+        nulls.clear();
+        nulls.extend_from_slice(self.channel.view_aligned(xsqlda.len().div_ceil(8))?);
+        let mut row = Vec::with_capacity(xsqlda.len());
+        for (i, x) in xsqlda.iter().enumerate() {
+            if nulls[i / 8] & (1u8 << (i % 8)) != 0 {
+                row.push(CellValue::Null);
+                continue;
+            }
+            let length = match x.io_length() {
+                // VARCHAR nunca passa do tamanho declarado no describe.
+                n if n < 0 => {
+                    let n = self.read_u32()? as usize;
+                    self.bounded(n, x.sqllen as usize)?
+                }
+                n => n as usize,
+            };
+            match x.value(self.channel.view_aligned(length)?) {
+                Ok(v) => row.push(v),
+                Err(e) => {
+                    // O resto da linha e das seguintes ficou no fio.
+                    self.channel.mark_failed();
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(row)
+    }
+
     fn op_sql_response(&mut self, xsqlda: &[XSQLVar]) -> Result<Vec<CellValue>, Error> {
         debug_print!("op_sql_response()");
-        let xsqlda_len = xsqlda.len();
-        let mut row: Vec<CellValue> = Vec::with_capacity(xsqlda_len);
         let mut opcode = self.next_opcode()?;
         // Respostas lazy pendentes (fechar cursor/statement) chegam ANTES da linha, como no fetch.
         while opcode == OP_RESPONSE && self.lazy_response_count > 0 {
@@ -1845,48 +1835,17 @@ impl WireProtocol {
             return Err(protocol_error("opcode inesperado no lugar da linha"));
         }
 
-        let count = utils::bytes_to_buint32(&self.recv_packets(4)?);
-        if count != 0 {
-            let mut n = xsqlda_len / 8;
-            if xsqlda.len() % 8 != 0 {
-                n += 1;
-            }
-
-            // Bitmap em bytes (sem teto de 128 colunas do antigo u128).
-            let null_bytes = self.recv_packets_alignment(n)?;
-            for (i, x) in xsqlda.iter().enumerate() {
-                let is_null = null_bytes
-                    .get(i / 8)
-                    .is_some_and(|byte| byte & (1u8 << (i % 8)) != 0);
-                if is_null {
-                    row.push(CellValue::Null)
-                } else {
-                    let ln = if x.io_length() < 0 {
-                        let n = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
-                        self.bounded(n, x.sqllen as usize)?
-                    } else {
-                        x.io_length() as usize
-                    };
-                    let raw_value = self.recv_packets_alignment(ln)?;
-                    match x.value(&raw_value) {
-                        Ok(v) => row.push(v),
-                        Err(e) => {
-                            self.channel.mark_failed();
-                            return Err(e.into());
-                        }
-                    }
-                }
-            }
+        if self.read_u32()? == 0 {
+            return Ok(Vec::new());
         }
-
-        Ok(row)
+        self.read_row(xsqlda, &mut Vec::new())
     }
 
     pub fn create_blob(&mut self, value: &[u8], trans_handle: i32) -> Result<Vec<u8>, Error> {
         // O buffer de saida suspenso volta SEMPRE, inclusive em erro.
         let saved = self.suspend_buffer();
         let result = self.write_blob(value, trans_handle);
-        self.resume_buffer(&saved);
+        self.resume_buffer(saved);
         result
     }
 
@@ -2037,14 +1996,36 @@ pub(crate) mod fluxo_de_fio {
         v
     }
 
-    /// WireProtocol ligado a um servidor que escreve `bytes` e depois fica calado.
+    /// WireProtocol ligado a um servidor que escreve `bytes`, fica calado e desliga quando o
+    /// cliente se despede (op_detach).
     pub(crate) fn wire(bytes: Vec<u8>, socket_timeout: u64) -> WireProtocol {
+        wire_to(bytes, socket_timeout, |stream| {
+            let goodbye = u32b(OP_DETACH);
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 || (n >= 8 && buf[n - 8..n - 4] == goodbye[..]) {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// Como `wire`, mas o servidor nunca reage a nada (rede meio aberta).
+    fn mute_wire(bytes: Vec<u8>, socket_timeout: u64) -> WireProtocol {
+        wire_to(bytes, socket_timeout, |_| thread::sleep(Duration::from_secs(8)))
+    }
+
+    fn wire_to(
+        bytes: Vec<u8>,
+        socket_timeout: u64,
+        afterwards: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> WireProtocol {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let _ = stream.write_all(&bytes);
-                thread::sleep(Duration::from_secs(8));
+                afterwards(&mut stream);
             }
         });
         let params = ConnParams {
@@ -2099,7 +2080,8 @@ pub(crate) mod fluxo_de_fio {
         use crate::compression::WireCompressor;
         use crate::fake_server::{FakeServer, Step};
         let refusal = response(0, &gds_error());
-        let compressed = WireCompressor::new().compress(&refusal).unwrap();
+        let mut compressed = Vec::new();
+        WireCompressor::new().compress_into(&refusal, &mut compressed).unwrap();
         for (compress, accept_type, reply) in [
             ("true", PTYPE_LAZY_SEND | PFLAG_COMPRESS, compressed),
             ("false", PTYPE_LAZY_SEND, refusal.clone()),
@@ -2238,7 +2220,7 @@ pub(crate) mod fluxo_de_fio {
     #[test]
     fn failed_channel_is_dropped_at_once_and_a_healthy_one_has_a_short_cleanup_deadline() {
         // Servidor mudo e prazo de socket de 1 s: a leitura falha e o canal fica marcado.
-        let mut wp = wire(Vec::new(), 1);
+        let mut wp = mute_wire(Vec::new(), 1);
         assert!(wp.op_response().is_err());
         assert!(wp.channel_failed());
         let started = Instant::now();
@@ -2249,7 +2231,7 @@ pub(crate) mod fluxo_de_fio {
             started.elapsed()
         );
         // Canal saudavel com prazo de socket de 30 s: o detach espera so o prazo de limpeza.
-        let wp = wire(Vec::new(), 30);
+        let wp = mute_wire(Vec::new(), 30);
         let started = Instant::now();
         drop(wp);
         assert!(
@@ -2410,6 +2392,81 @@ pub(crate) mod fluxo_de_fio {
         let mut wp = wire(bytes, 3);
         assert!(matches!(wp.op_response(), Err(Error::FirebirdError(ref e)) if e.message.contains("limite")));
         assert!(wp.channel_failed());
+    }
+
+    /// Linha com mais de 8 colunas, nulos em posicoes variadas e enchimento, entregue um byte por
+    /// vez, seguida de outra linha: tudo no lugar certo.
+    #[test]
+    fn rows_split_at_every_byte_are_read_in_place() {
+        use crate::fake_server::{FakeServer, Step};
+        let types = [
+            (SQL_TYPE_VARYING, 5), (SQL_TYPE_TEXT, 3), (SQL_TYPE_LONG, 4), (SQL_TYPE_BOOLEAN, 1),
+            (SQL_TYPE_INT64, 8), (SQL_TYPE_VARYING, 5), (SQL_TYPE_BLOB, 8), (SQL_TYPE_DOUBLE, 8),
+            (SQL_TYPE_SHORT, 2), (SQL_TYPE_VARYING, 5),
+        ];
+        let columns: Vec<XSQLVar> = types
+            .iter()
+            .map(|(sqltype, sqllen)| {
+                let mut x = varying_column(*sqllen);
+                x.sqltype = *sqltype;
+                x
+            })
+            .collect();
+        let row = |nulls: [u8; 2]| {
+            let values = [
+                xdr(b"abcde"), b"xy \0".to_vec(), u32b(7), vec![1, 0, 0, 0],
+                9i64.to_be_bytes().to_vec(), xdr(b""), vec![8; 8], 1.5f64.to_be_bytes().to_vec(),
+                u32b(3), xdr(b"z"),
+            ];
+            let mut v = u32b(OP_FETCH_RESPONSE);
+            v.extend(u32b(0));
+            v.extend(u32b(1));
+            v.extend([nulls[0], nulls[1], 0, 0]);
+            for (i, value) in values.iter().enumerate() {
+                if nulls[i / 8] & (1 << (i % 8)) == 0 {
+                    v.extend(value);
+                }
+            }
+            v
+        };
+        let mut bytes = row([0, 0]);
+        bytes.extend(row([0b0100_0101, 0b10]));
+        bytes.extend(u32b(OP_FETCH_RESPONSE));
+        bytes.extend(u32b(100));
+        bytes.extend(u32b(0));
+        let server = FakeServer::new(vec![Step::SendByteByByte(bytes)]);
+        let mut wp = server.wire();
+        let (rows, more) = wp.op_fetch_response(&columns).unwrap();
+        assert!(!more);
+        let full = [
+            CellValue::Varying("abcde".into()), CellValue::Text("xy".into()), CellValue::Long(7),
+            CellValue::Boolean(true), CellValue::Int64(9), CellValue::Varying(String::new()),
+            CellValue::BlobBinary(vec![8; 8]), CellValue::Double(1.5), CellValue::Short(3),
+            CellValue::Varying("z".into()),
+        ];
+        assert_eq!(rows[0], full);
+        for (i, cell) in rows[1].iter().enumerate() {
+            let expected = if [0, 2, 6, 9].contains(&i) { &CellValue::Null } else { &full[i] };
+            assert_eq!(cell, expected, "coluna {i}");
+        }
+        drop(wp);
+        server.verify();
+    }
+
+    #[test]
+    fn packets_are_padded_by_the_value_size_and_the_output_buffer_shrinks_back() {
+        let mut wp = mute_wire(vec![], 3);
+        for start in 0..4 {
+            for n in 0..10 {
+                let value = vec![9u8; n];
+                wp.write_buf = vec![7; start];
+                wp.pack_bytes(&value);
+                assert_eq!(wp.write_buf[start..], utils::xdr_bytes(&value), "{start} {n}");
+            }
+        }
+        wp.write_buf = vec![0; 3 << 20];
+        wp.send_packets().unwrap();
+        assert!(wp.write_buf.capacity() <= WRITE_BUFFER_KEEP);
     }
 
     fn varying_column(sqllen: i32) -> XSQLVar {

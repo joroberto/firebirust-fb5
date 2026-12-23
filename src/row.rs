@@ -62,7 +62,7 @@ impl Row {
         CellValue: CellValueToVal<T>,
     {
         if let Some(cell_value) = self.row.get(idx) {
-            cell_value.clone().to_val()
+            cell_value.to_val_ref()
         } else {
             Err(Error::ValueError(ValueError::new(
                 "This index doesn't exists",
@@ -72,6 +72,54 @@ impl Row {
 
     pub fn cells(&self) -> &[CellValue] {
         &self.row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tipo de fora do driver que implementa so `to_val`, como o trait publico sempre pediu.
+    struct Shouted(String);
+    impl CellValueToVal<Shouted> for CellValue {
+        fn to_val(self) -> Result<Shouted, Error> {
+            let text: String = self.to_val()?;
+            Ok(Shouted(text.to_uppercase()))
+        }
+    }
+
+    #[test]
+    fn get_returns_the_same_values_as_to_val_and_can_be_repeated() {
+        let cells = vec![
+            CellValue::Varying("aé".into()),
+            CellValue::Text("b".into()),
+            CellValue::BlobText(vec![b'x', 0xff]), // UTF-8 invalido: conversao com perda, como sempre
+            CellValue::BlobBinary(vec![1, 2, 3]),
+            CellValue::Null,
+            CellValue::Long(7),
+        ];
+        let row = Row { row: cells.clone() };
+        for _ in 0..2 {
+            for (i, cell) in cells.iter().enumerate() {
+                let direct: Result<String, Error> = cell.clone().to_val();
+                assert_eq!(row.get::<String>(i).ok(), direct.ok(), "{i}");
+                let direct: Result<Option<String>, Error> = cell.clone().to_val();
+                assert_eq!(row.get::<Option<String>>(i).ok(), direct.ok(), "{i}");
+                let direct: Result<Vec<u8>, Error> = cell.clone().to_val();
+                assert_eq!(row.get::<Vec<u8>>(i).ok(), direct.ok(), "{i}");
+                let direct: Result<i64, Error> = cell.clone().to_val();
+                assert_eq!(row.get::<i64>(i).ok(), direct.ok(), "{i}");
+            }
+        }
+        assert_eq!(row.get::<String>(2).unwrap(), "x\u{fffd}");
+        assert_eq!(row.get::<Shouted>(0).unwrap().0, "AÉ");
+        assert!(row.get::<Option<Shouted>>(4).unwrap().is_none());
+        assert!(row.get::<i32>(6).is_err());
+        // Emprestado, sem consumir a celula.
+        let borrowed: Vec<u8> = cells[3].to_val_ref().unwrap();
+        assert_eq!(borrowed, [1, 2, 3]);
+        let borrowed: Option<String> = cells[4].to_val_ref().unwrap();
+        assert_eq!(borrowed, None);
     }
 }
 

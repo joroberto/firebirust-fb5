@@ -44,7 +44,14 @@ fn quaterround_u32(state: &mut [u32; 16], i: usize, j: usize, k: usize, l: usize
 }
 
 pub(crate) trait CryptTranslator: Send {
-    fn translate(&mut self, plain: &[u8]) -> Vec<u8>;
+    /// Cifra/decifra no lugar, seguindo de onde a chamada anterior parou.
+    fn apply(&mut self, data: &mut [u8]);
+
+    fn translate(&mut self, plain: &[u8]) -> Vec<u8> {
+        let mut data = plain.to_vec();
+        self.apply(&mut data);
+        data
+    }
 }
 
 #[derive(Debug)]
@@ -133,29 +140,28 @@ impl ChaCha {
         for i in 0..16 {
             x[i] = x[i].wrapping_add(state[i]);
         }
-        let key_stream = x
-            .iter()
-            .flat_map(|state| state.to_le_bytes())
-            .collect::<Vec<u8>>();
-
-        self.block.copy_from_slice(&key_stream);
+        for (bytes, word) in self.block.chunks_exact_mut(4).zip(x) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
         self.block_pos = 0;
     }
 }
 
 impl CryptTranslator for ChaCha {
-    fn translate(&mut self, plain: &[u8]) -> Vec<u8> {
-        let mut enc = vec![0u8; plain.len()];
-
-        for i in 0..plain.len() {
-            enc[i] = plain[i] ^ self.block[self.block_pos];
-            self.block_pos += 1;
-            if self.block.len() == self.block_pos {
-                self.counter += 1;
-                self.set_chacha20_round_block()
+    fn apply(&mut self, mut data: &mut [u8]) {
+        while !data.is_empty() {
+            let n = data.len().min(self.block.len() - self.block_pos);
+            let (now, rest) = data.split_at_mut(n);
+            for (byte, key) in now.iter_mut().zip(&self.block[self.block_pos..]) {
+                *byte ^= key;
             }
+            self.block_pos += n;
+            if self.block_pos == self.block.len() {
+                self.counter += 1;
+                self.set_chacha20_round_block();
+            }
+            data = rest;
         }
-        enc
     }
 }
 
@@ -194,9 +200,8 @@ impl Arc4 {
 }
 
 impl CryptTranslator for Arc4 {
-    fn translate(&mut self, plain: &[u8]) -> Vec<u8> {
-        let mut enc: Vec<u8> = Vec::new();
-        for i in 0..plain.len() {
+    fn apply(&mut self, data: &mut [u8]) {
+        for byte in data {
             self.x = (self.x + 1) % 256;
             self.y = (self.y + self.state[self.x] as usize) % 256;
 
@@ -206,11 +211,51 @@ impl CryptTranslator for Arc4 {
 
             let xor_index: usize =
                 (self.state[self.x] as usize + self.state[self.y] as usize) % 256;
-            enc.push(plain[i] ^ self.state[xor_index]);
+            *byte ^= self.state[xor_index];
         }
-
-        enc
     }
+}
+
+/// Cifra aplicada no lugar, com o fluxo cortado em qualquer ponto: mesmo resultado, byte a byte, de
+/// uma passada so e do vetor conhecido.
+#[test]
+fn in_place_cipher_gives_the_same_stream_at_any_split() {
+    let key = hex::decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").unwrap();
+    let plain: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
+    let ciphers: Vec<Box<dyn Fn() -> Box<dyn CryptTranslator>>> = vec![
+        Box::new({ let key = key.clone(); move || Box::new(ChaCha::new(&key, &[7u8; 12]).unwrap()) }),
+        Box::new({ let key = key.clone(); move || Box::new(ChaCha::new(&key, &[7u8; 8]).unwrap()) }),
+        Box::new(|| Box::new(Arc4::new(b"a key").unwrap())),
+    ];
+    for new_cipher in &ciphers {
+        let whole = new_cipher().translate(&plain);
+        assert_ne!(whole, plain);
+        for split in [0, 1, 2, 63, 64, 65, 127, 128, 129, 999, 1000] {
+            let mut cipher = new_cipher();
+            let mut data = plain.clone();
+            let (a, b) = data.split_at_mut(split);
+            cipher.apply(a);
+            cipher.apply(b);
+            assert_eq!(data, whole, "corte em {split}");
+        }
+        let mut cipher = new_cipher();
+        let mut data = plain.clone();
+        data.chunks_mut(3).for_each(|c| cipher.apply(c));
+        assert_eq!(data, whole, "de 3 em 3");
+    }
+}
+
+/// RFC 8439, 2.4.2 (contador inicial 0 aqui: o 1o bloco do driver e o de contador 0).
+#[test]
+fn chacha_block_function_matches_the_rfc_vector() {
+    // RFC 8439 A.1, vetor 1: chave, nonce e contador zero.
+    let mut stream = [0u8; 64];
+    ChaCha::new(&[0u8; 32], &[0u8; 12]).unwrap().apply(&mut stream);
+    assert_eq!(
+        hex::encode(stream),
+        "76b8e0ada0f13d90405d6ae55386bd28bdd219b8a08ded1aa836efcc8b770dc7\
+         da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586"
+    );
 }
 
 #[test]

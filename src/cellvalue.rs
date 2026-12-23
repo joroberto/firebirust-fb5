@@ -52,6 +52,15 @@ pub trait CellValueToVal<T> {
     fn to_val(self) -> Result<T, Error>
     where
         Self: std::marker::Sized;
+
+    /// O mesmo valor de `to_val`, sem consumir a celula (`Row::get`). O padrao copia a celula
+    /// inteira; texto e binario tem versao propria, que copia so o conteudo devolvido.
+    fn to_val_ref(&self) -> Result<T, Error>
+    where
+        Self: std::marker::Sized + Clone,
+    {
+        self.clone().to_val()
+    }
 }
 
 impl<T> CellValueToVal<Option<T>> for CellValue
@@ -64,15 +73,31 @@ where
             _ => Ok(Some(self.to_val()?)),
         }
     }
+
+    fn to_val_ref(&self) -> Result<Option<T>, Error> {
+        match self {
+            CellValue::Null => Ok(None),
+            _ => Ok(Some(self.to_val_ref()?)),
+        }
+    }
 }
 
 impl CellValueToVal<String> for CellValue {
     fn to_val(self) -> Result<String, Error> {
         match self {
-            CellValue::Text(v) => Ok(v.to_string()),
-            CellValue::Varying(v) => Ok(v.to_string()),
-            CellValue::BlobBinary(v) => Ok(String::from_utf8_lossy(&v).to_string()),
-            CellValue::BlobText(v) => Ok(String::from_utf8_lossy(&v).to_string()),
+            CellValue::Text(v) | CellValue::Varying(v) => Ok(v),
+            CellValue::BlobBinary(v) | CellValue::BlobText(v) => Ok(String::from_utf8(v)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())),
+            _ => Err(Error::ValueError(ValueError::new("Can't convert string"))),
+        }
+    }
+
+    fn to_val_ref(&self) -> Result<String, Error> {
+        match self {
+            CellValue::Text(v) | CellValue::Varying(v) => Ok(v.clone()),
+            CellValue::BlobBinary(v) | CellValue::BlobText(v) => {
+                Ok(String::from_utf8_lossy(v).into_owned())
+            }
             _ => Err(Error::ValueError(ValueError::new("Can't convert string"))),
         }
     }
@@ -157,8 +182,14 @@ impl CellValueToVal<f32> for CellValue {
 impl CellValueToVal<Vec<u8>> for CellValue {
     fn to_val(self) -> Result<Vec<u8>, Error> {
         match self {
-            CellValue::BlobBinary(v) => Ok(v.clone()),
-            CellValue::BlobText(v) => Ok(v.clone()),
+            CellValue::BlobBinary(v) | CellValue::BlobText(v) => Ok(v),
+            _ => Err(Error::ValueError(ValueError::new("Can't convert binary"))),
+        }
+    }
+
+    fn to_val_ref(&self) -> Result<Vec<u8>, Error> {
+        match self {
+            CellValue::BlobBinary(v) | CellValue::BlobText(v) => Ok(v.clone()),
             _ => Err(Error::ValueError(ValueError::new("Can't convert binary"))),
         }
     }

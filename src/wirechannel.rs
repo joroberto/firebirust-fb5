@@ -25,13 +25,17 @@ use super::crypt_translater::{Arc4, ChaCha, CryptTranslator};
 use super::error::Error;
 use digest::Digest;
 use sha2::Sha256;
-use std::collections::VecDeque;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+/// Tamanho normal do buffer de leitura (e do de bytes crus, com compressao).
+const READ_BUFFER_SIZE: usize = 64 * 1024;
+/// Buffer que cresceu alem disto por causa de um valor grande volta ao normal na leitura seguinte.
+const READ_BUFFER_KEEP: usize = 256 * 1024;
+
 pub struct WireChannel {
-    stream: TcpStream,  // Keep reference for timeout control
+    stream: TcpStream,
     /// Prazo de leitura/escrita configurado na conexao (None = sem prazo); um
     /// `set_read_timeout` temporario volta para este valor, nao para "sem prazo".
     socket_timeout: Option<Duration>,
@@ -41,9 +45,14 @@ pub struct WireChannel {
     io_failed: bool,
     /// `wait_for_event` espera de proposito com prazo curto: timeout ali nao e falha.
     tolerate_timeout: bool,
-    reader: BufReader<TcpStream>,
-    writer: BufWriter<TcpStream>,
-    read_buf: VecDeque<u8>,  // VecDeque for O(1) pop_front
+    /// Bytes prontos (decifrados e descomprimidos) em `read_buf[read_pos..read_end]`.
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_end: usize,
+    /// Bytes ainda comprimidos do ultimo `recv`; so existe com compressao.
+    packed_buf: Vec<u8>,
+    /// Bytes de saida, ja comprimidos e cifrados, a espera do `flush`.
+    out_buf: Vec<u8>,
     read_trans: Option<Box<dyn CryptTranslator>>,
     write_trans: Option<Box<dyn CryptTranslator>>,
     compressor: Option<WireCompressor>,
@@ -85,18 +94,16 @@ impl WireChannel {
         stream.set_write_timeout(socket_timeout)?;
         // CRITICAL: Disable Nagle's algorithm for low-latency operations
         stream.set_nodelay(true)?;
-        // Buffer size matching fbclient's MAX_DATA_HW (32KB)
-        const BUFFER_SIZE: usize = 32768;
-        let reader = BufReader::with_capacity(BUFFER_SIZE, stream.try_clone()?);
-        let writer = BufWriter::with_capacity(BUFFER_SIZE, stream.try_clone()?);
         Ok(WireChannel {
             stream,
             socket_timeout,
             io_failed: false,
             tolerate_timeout: false,
-            reader,
-            writer,
-            read_buf: VecDeque::with_capacity(BUFFER_SIZE),
+            read_buf: vec![0; READ_BUFFER_SIZE],
+            read_pos: 0,
+            read_end: 0,
+            packed_buf: Vec::new(),
+            out_buf: Vec::new(),
             read_trans: None,
             write_trans: None,
             compressor: None,
@@ -106,28 +113,13 @@ impl WireChannel {
 
     /// Set read timeout for the underlying socket
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> Result<(), Error> {
-        self.apply_read_timeout(timeout)?;
-        Ok(())
-    }
-
-    /// O leitor e o escritor usam copias (`try_clone`) do socket; no Windows uma mudanca de
-    /// prazo feita so na copia original nao chega a elas. Aplica nas tres.
-    fn apply_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         self.stream.set_read_timeout(timeout)?;
-        self.reader.get_ref().set_read_timeout(timeout)?;
-        self.writer.get_ref().set_read_timeout(timeout)
-    }
-
-    fn apply_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
-        self.stream.set_write_timeout(timeout)?;
-        self.reader.get_ref().set_write_timeout(timeout)?;
-        self.writer.get_ref().set_write_timeout(timeout)
+        Ok(())
     }
 
     /// Volta ao prazo de leitura da conexao (depois de um `set_read_timeout` temporario).
     pub fn restore_read_timeout(&self) -> Result<(), Error> {
-        self.apply_read_timeout(self.socket_timeout)?;
-        Ok(())
+        self.set_read_timeout(self.socket_timeout)
     }
 
     /// O canal ja falhou (I/O ou protocolo): nao falar mais com ele.
@@ -139,7 +131,13 @@ impl WireChannel {
     pub fn mark_failed(&mut self) {
         self.io_failed = true;
         // Nada do que sobrou no fio/nos buffers vale mais.
-        self.read_buf.clear();
+        self.discard();
+    }
+
+    fn discard(&mut self) {
+        self.read_pos = 0;
+        self.read_end = 0;
+        self.out_buf.clear();
     }
 
     fn dead() -> Error {
@@ -155,14 +153,14 @@ impl WireChannel {
 
     /// Prazo curto de leitura e escrita para limpeza (`Drop`) de conexao saudavel.
     pub fn set_cleanup_timeout(&self, limit: Duration) {
-        let _ = self.apply_read_timeout(Some(limit));
-        let _ = self.apply_write_timeout(Some(limit));
+        let _ = self.stream.set_read_timeout(Some(limit));
+        let _ = self.stream.set_write_timeout(Some(limit));
     }
 
     /// Volta aos prazos configurados na conexao (leitura e escrita).
     pub fn restore_timeouts(&self) {
-        let _ = self.apply_read_timeout(self.socket_timeout);
-        let _ = self.apply_write_timeout(self.socket_timeout);
+        let _ = self.stream.set_read_timeout(self.socket_timeout);
+        let _ = self.stream.set_write_timeout(self.socket_timeout);
     }
 
     fn note_failure(&mut self, error: &Error) {
@@ -176,18 +174,47 @@ impl WireChannel {
             return;
         }
         self.io_failed = true;
-        self.read_buf.clear();
+        self.discard();
     }
 
     pub fn read(&mut self, n: usize) -> Result<Vec<u8>, Error> {
+        self.view(n).map(<[u8]>::to_vec)
+    }
+
+    /// Os proximos `n` bytes, sem copia: a fatia vale ate a proxima chamada ao canal.
+    pub fn view(&mut self, n: usize) -> Result<&[u8], Error> {
+        self.take(n, 0)
+    }
+
+    /// Como `view`, consumindo tambem o enchimento ate multiplo de 4 (XDR).
+    pub fn view_aligned(&mut self, n: usize) -> Result<&[u8], Error> {
+        self.take(n, (4 - n % 4) % 4)
+    }
+
+    fn take(&mut self, n: usize, padding: usize) -> Result<&[u8], Error> {
         if self.io_failed {
             return Err(Self::dead());
         }
-        let result = self.read_raw(n);
-        if let Err(e) = &result {
-            self.note_failure(e);
+        let Some(total) = n.checked_add(padding) else {
+            self.mark_failed();
+            return Err(Error::FirebirdError(crate::error::FirebirdError::new(
+                "comprimento do fio acima do limite",
+                0,
+            )));
+        };
+        if let Err(e) = self.fill(total) {
+            self.note_failure(&e);
+            return Err(e);
         }
-        result
+        // So anda depois de os bytes terem chegado: um prazo vencido no meio nao perde nada.
+        let start = self.read_pos;
+        self.read_pos += total;
+        Ok(&self.read_buf[start..start + n])
+    }
+
+    #[cfg(test)]
+    fn buffered_capacity(&self) -> usize {
+        self.read_buf.capacity()
     }
 
     pub fn write(&mut self, buf: &[u8]) -> Result<(), Error> {
@@ -240,68 +267,221 @@ impl WireChannel {
         Ok(())
     }
 
-    fn read_raw(&mut self, n: usize) -> Result<Vec<u8>, Error> {
-        // Fill buffer if needed
-        while self.read_buf.len() < n {
-            let mut input_buf = [0u8; 8192];
-            let ln = self.reader.read(&mut input_buf)?;
-            if ln == 0 {
-                return Err(Error::IoError(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "Connection closed",
-                )));
-            }
-
-            // Apply decryption first if enabled
-            let decrypted = if let Some(ref mut trans) = self.read_trans {
-                trans.translate(&input_buf[..ln]).to_vec()
-            } else {
-                input_buf[..ln].to_vec()
-            };
-
-            // Then apply decompression if enabled
-            let data = if self.compressed {
-                if let Some(ref mut comp) = self.compressor {
-                    comp.decompress(&decrypted)?
-                } else {
-                    decrypted
-                }
-            } else {
-                decrypted
-            };
-
-            self.read_buf.extend(&data);
+    /// Garante `n` bytes prontos a partir de `read_pos`.
+    fn fill(&mut self, n: usize) -> Result<(), Error> {
+        if self.read_end - self.read_pos >= n {
+            return Ok(());
         }
+        // Unico ponto em que o conteudo muda de lugar: aqui nao ha fatia emprestada.
+        self.read_buf.copy_within(self.read_pos..self.read_end, 0);
+        self.read_end -= self.read_pos;
+        self.read_pos = 0;
+        let size = n.next_power_of_two().max(READ_BUFFER_SIZE);
+        if self.read_buf.len() < size {
+            self.read_buf.resize(size, 0);
+        } else if self.read_buf.len() > READ_BUFFER_KEEP && size <= READ_BUFFER_KEEP && self.read_end <= size {
+            self.read_buf.truncate(size);
+            self.read_buf.shrink_to_fit();
+        }
+        while self.read_end < n {
+            self.receive()?;
+        }
+        Ok(())
+    }
 
-        // Efficient extraction using drain - O(n) instead of O(n²)
-        let v: Vec<u8> = self.read_buf.drain(..n).collect();
-        Ok(v)
+    /// Um `recv` do socket: decifra (cada byte uma vez so) e, com compressao, descomprime.
+    fn receive(&mut self) -> Result<(), Error> {
+        if self.compressed {
+            self.packed_buf.resize(READ_BUFFER_SIZE, 0);
+            let received = Self::recv(&self.stream, &mut self.packed_buf)?;
+            let mut packed = &mut self.packed_buf[..received];
+            if let Some(cipher) = &mut self.read_trans {
+                cipher.apply(packed);
+            }
+            let Some(compressor) = &mut self.compressor else {
+                return Err(Self::dead());
+            };
+            loop {
+                if self.read_end == self.read_buf.len() {
+                    self.read_buf.resize(self.read_buf.len() * 2, 0);
+                }
+                let room = &mut self.read_buf[self.read_end..];
+                let (used, made) = compressor.decompress_slice(packed, room)?;
+                let full = made == room.len();
+                self.read_end += made;
+                packed = &mut packed[used..];
+                if packed.is_empty() && !full {
+                    return Ok(());
+                }
+            }
+        }
+        let received = Self::recv(&self.stream, &mut self.read_buf[self.read_end..])?;
+        let fresh = self.read_end..self.read_end + received;
+        self.read_end = fresh.end;
+        if let Some(cipher) = &mut self.read_trans {
+            cipher.apply(&mut self.read_buf[fresh]);
+        }
+        Ok(())
+    }
+
+    fn recv(mut stream: &TcpStream, room: &mut [u8]) -> Result<usize, Error> {
+        match stream.read(room)? {
+            0 => Err(Error::IoError(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Connection closed",
+            ))),
+            n => Ok(n),
+        }
     }
 
     fn write_raw(&mut self, buf: &[u8]) -> Result<(), Error> {
-        // Apply compression first if enabled
-        let compressed = if self.compressed {
-            if let Some(ref mut comp) = self.compressor {
-                comp.compress(buf)?
-            } else {
-                buf.to_vec()
-            }
-        } else {
-            buf.to_vec()
-        };
-
-        // Then apply encryption if enabled
-        if let Some(ref mut trans) = self.write_trans {
-            self.writer.write_all(&*trans.translate(&compressed))?;
-        } else {
-            self.writer.write_all(&compressed)?;
+        let start = self.out_buf.len();
+        match &mut self.compressor {
+            Some(compressor) if self.compressed => compressor.compress_into(buf, &mut self.out_buf)?,
+            _ => self.out_buf.extend_from_slice(buf),
+        }
+        if let Some(cipher) = &mut self.write_trans {
+            cipher.apply(&mut self.out_buf[start..]);
         }
         Ok(())
     }
 
     fn flush_raw(&mut self) -> Result<(), Error> {
-        self.writer.flush()?;
-        Ok(())
+        let sent = (&self.stream).write_all(&self.out_buf);
+        self.out_buf.clear();
+        self.out_buf.shrink_to(READ_BUFFER_KEEP);
+        Ok(sent?)
+    }
+}
+
+#[cfg(test)]
+mod leitura {
+    use super::*;
+    use crate::fake_server::{FakeServer, Step};
+    use std::time::Instant;
+
+    const LIMIT: Duration = Duration::from_secs(3);
+    const KEY: &[u8] = b"chave da sessao";
+
+    fn ciphered(plain: &[u8]) -> Vec<u8> {
+        let key = Sha256::digest(KEY).to_vec();
+        ChaCha::new(&key, &[7u8; 12]).unwrap().translate(plain)
+    }
+
+    fn channel(server: &FakeServer, cipher: bool) -> WireChannel {
+        let mut channel = server.channel(LIMIT);
+        if cipher {
+            channel.set_crypt_key(b"ChaCha", KEY, &[7u8; 12]).unwrap();
+        }
+        channel
+    }
+
+    /// Metade do opcode, prazo vencido (espera de evento) e a outra metade: cada byte e decifrado
+    /// UMA vez e nada se perde.
+    #[test]
+    fn a_tolerated_timeout_in_the_middle_of_a_word_loses_nothing() {
+        for cipher in [false, true] {
+            let plain = [0u8, 0, 0, 52, 0, 0, 0, 7];
+            let wire = if cipher { ciphered(&plain) } else { plain.to_vec() };
+            let server = FakeServer::new(vec![
+                Step::Send(wire[..2].to_vec()),
+                Step::Pause(Duration::from_millis(250)),
+                Step::Send(wire[2..].to_vec()),
+            ]);
+            let mut channel = channel(&server, cipher);
+            channel.set_tolerate_timeout(true);
+            channel.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+            assert!(matches!(channel.view(4), Err(Error::IoError(_))));
+            assert!(!channel.is_failed());
+            channel.set_tolerate_timeout(false);
+            channel.restore_read_timeout().unwrap();
+            assert_eq!(channel.view(4).unwrap(), &plain[..4]);
+            assert_eq!(channel.view(4).unwrap(), &plain[4..]);
+        }
+    }
+
+    #[test]
+    fn an_empty_view_never_waits_for_the_socket_and_padding_is_consumed() {
+        let server = FakeServer::new(vec![Step::Send(b"abcde\0\0\0fghi".to_vec()), Step::Pause(LIMIT)]);
+        let mut channel = channel(&server, false);
+        let started = Instant::now();
+        assert_eq!(channel.view(0).unwrap(), b"");
+        assert_eq!(channel.view_aligned(0).unwrap(), b"");
+        assert_eq!(channel.view_aligned(5).unwrap(), b"abcde");
+        assert_eq!(channel.view_aligned(4).unwrap(), b"fghi");
+        assert_eq!(channel.view(0).unwrap(), b"");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(channel.view_aligned(usize::MAX), Err(Error::FirebirdError(_))));
+    }
+
+    /// Valor muito maior que o buffer, partido em qualquer lugar: chega inteiro, o que vem depois
+    /// segue alinhado e o buffer volta ao tamanho normal.
+    #[test]
+    fn a_huge_value_is_read_whole_and_the_buffer_shrinks_back() {
+        let big: Vec<u8> = (0..600_001u32).map(|i| (i % 251) as u8).collect();
+        for (cipher, compress) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut plain = big.clone();
+            plain.extend([0, 0, 0]); // enchimento
+            plain.extend(b"fim!");
+            let mut wire = plain;
+            if compress {
+                let mut out = Vec::new();
+                WireCompressor::new().compress_into(&wire, &mut out).unwrap();
+                wire = out;
+            }
+            if cipher {
+                wire = ciphered(&wire);
+            }
+            let server = FakeServer::new(vec![Step::Send(wire), Step::Hangup]);
+            let mut channel = channel(&server, cipher);
+            if compress {
+                channel.enable_compression();
+            }
+            assert!(channel.view_aligned(big.len()).unwrap() == &big[..], "{cipher} {compress}");
+            assert_eq!(channel.view(4).unwrap(), b"fim!");
+            assert!(channel.view(1).is_err()); // nada mais: o servidor desliga
+            assert!(channel.buffered_capacity() <= READ_BUFFER_KEEP, "{}", channel.buffered_capacity());
+        }
+    }
+
+    #[test]
+    fn what_is_written_arrives_ciphered_and_compressed_in_order() {
+        let requests: [&[u8]; 3] = [b"um pedido", &[5u8; 70_000], b"outro"];
+        for (cipher, compress) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut compressor = WireCompressor::new();
+            let mut wire = Vec::new();
+            for request in requests {
+                if compress {
+                    compressor.compress_into(request, &mut wire).unwrap();
+                } else {
+                    wire.extend_from_slice(request);
+                }
+            }
+            if cipher {
+                wire = ciphered(&wire);
+            }
+            let server = FakeServer::new(vec![Step::Expect(wire)]);
+            let mut channel = channel(&server, cipher);
+            if compress {
+                channel.enable_compression();
+            }
+            for request in requests {
+                channel.write(request).unwrap();
+                channel.flush().unwrap();
+            }
+            drop(channel);
+            server.verify();
+        }
+    }
+
+    #[test]
+    fn a_dead_channel_gives_no_bytes_even_if_some_were_buffered() {
+        let server = FakeServer::new(vec![Step::Send(vec![1; 12])]);
+        let mut channel = channel(&server, false);
+        assert_eq!(channel.view(4).unwrap(), &[1; 4]);
+        channel.mark_failed();
+        assert!(channel.view(4).is_err());
+        assert!(channel.view(0).is_err());
     }
 }
 

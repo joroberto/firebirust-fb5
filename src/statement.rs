@@ -29,7 +29,6 @@ use super::row::{MappedRows, Row, Rows};
 use super::xsqlvar::XSQLVar;
 use super::*;
 
-use maplit::hashmap;
 use std::collections::VecDeque;
 
 const DSQL_CLOSE: i32 = 1;
@@ -127,6 +126,8 @@ pub struct Statement<'conn> {
     pub(crate) xsqlda: Vec<XSQLVar>,
     autocommit: bool,
     params: Vec<(Vec<u8>, Vec<u8>, bool)>,
+    /// Descritor (BLR) das colunas de saida, montado na primeira execucao que le linhas.
+    blr: Vec<u8>,
     /// Linhas afetadas/lidas pela ultima execucao; `None` = o servidor nao informou.
     last_affected: Option<usize>,
 }
@@ -148,6 +149,7 @@ impl Statement<'_> {
             xsqlda,
             autocommit,
             params: Vec::new(),
+            blr: Vec::new(),
             last_affected: Some(0),
         }
     }
@@ -171,40 +173,6 @@ impl Statement<'_> {
         param.validate()?;
         self.params.push(param.to_value_blr_isnull());
         Ok(())
-    }
-
-    fn fetch_records(&self, trans_handle: i32) -> Result<VecDeque<Vec<CellValue>>, Error> {
-        let mut rows = VecDeque::new();
-        let blr = self.calc_blr()?;
-
-        loop {
-            let (rows_segment, more_data) =
-                self.conn._fetch(self.stmt_handle, &blr, &self.xsqlda)?;
-            rows.extend(rows_segment);
-            if !more_data {
-                break;
-            }
-        }
-
-        for row in rows.iter_mut() {
-            for cell in row.iter_mut() {
-                match cell {
-                    CellValue::BlobBinary(blob_id) => {
-                        // Falha de leitura do BLOB e erro do chamador: nunca vira valor vazio.
-                        let blob = self.conn._get_blob_segments(&blob_id, trans_handle)?;
-                        *cell = CellValue::BlobBinary(blob);
-                    }
-                    CellValue::BlobText(blob_id) => {
-                        // Falha de leitura do BLOB e erro do chamador: nunca vira valor vazio.
-                        let blob = self.conn._get_blob_segments(&blob_id, trans_handle)?;
-                        *cell = CellValue::BlobText(blob);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        Ok(rows)
     }
 
     fn trans(&self) -> Result<i32, Error> {
@@ -259,12 +227,12 @@ impl Statement<'_> {
 
         if opens_cursor(self.stmt_type) {
             // Pipeline execute+fetch: sends both ops before reading responses
-            let blr = self.calc_blr()?;
+            self.describe_output()?;
             self.conn._execute_and_request_rows(
                 trans,
                 self.stmt_handle,
                 self.params.as_slice(),
-                &blr,
+                &self.blr,
             )?;
             let cursor = OpenCursor { conn: self.conn, stmt_handle: self.stmt_handle };
             let (first_batch, more_data) = self.conn._read_rows(&self.xsqlda)?;
@@ -273,7 +241,7 @@ impl Statement<'_> {
             // Fetch remaining rows if more data available
             if more_data {
                 loop {
-                    let (batch, more) = self.conn._fetch(self.stmt_handle, &blr, &self.xsqlda)?;
+                    let (batch, more) = self.conn._fetch(self.stmt_handle, &self.blr, &self.xsqlda)?;
                     rows.extend(batch);
                     if !more {
                         break;
@@ -290,12 +258,12 @@ impl Statement<'_> {
             }
         } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
             // EXECUTE PROCEDURE com saida e DML ... RETURNING: uma linha so, por op_execute2.
-            let blr = self.calc_blr()?;
+            self.describe_output()?;
             let row = self.conn._execute_singleton(
                 trans,
                 self.stmt_handle,
                 self.params.as_slice(),
-                &blr,
+                &self.blr,
                 &self.xsqlda,
             )?;
             if !row.is_empty() {
@@ -434,8 +402,11 @@ impl Statement<'_> {
         }
     }
 
-    fn calc_blr(&self) -> Result<Vec<u8>, Error> {
-        columns_blr(&self.xsqlda)
+    fn describe_output(&mut self) -> Result<(), Error> {
+        if self.blr.is_empty() {
+            self.blr = columns_blr(&self.xsqlda)?;
+        }
+        Ok(())
     }
 }
 
@@ -452,58 +423,48 @@ impl Drop for Statement<'_> {
 
 pub(crate) fn columns_blr(xsqlda: &[XSQLVar]) -> Result<Vec<u8>, Error> {
     let ln = xsqlda.len() * 2;
-    let mut blr: Vec<u8> = vec![5, 2, 4, 0, (ln & 255) as u8, (ln >> 8) as u8];
-
+    let mut blr = Vec::with_capacity(8 + xsqlda.len() * 5);
+    blr.extend([5, 2, 4, 0, (ln & 255) as u8, (ln >> 8) as u8]);
     for x in xsqlda {
-        // Tipo sem descritor BLR (TZ estendido) e erro claro, nunca panic nem BLR errado.
-        let descriptor: Vec<u8> = match x.sqltype {
-            SQL_TYPE_NULL => vec![14, 0, 0],
+        let (low, high) = ((x.sqllen & 255) as u8, (x.sqllen >> 8) as u8);
+        let scale = x.sqlscale as u8;
+        let descriptor: &[u8] = match x.sqltype {
+            SQL_TYPE_VARYING => &[37, low, high],
+            SQL_TYPE_TEXT => &[14, low, high],
+            SQL_TYPE_LONG => &[8, scale],
+            SQL_TYPE_SHORT => &[7, scale],
+            SQL_TYPE_INT64 => &[16, scale],
+            SQL_TYPE_INT128 | SQL_TYPE_DEC_FIXED => &[26, scale],
+            SQL_TYPE_QUAD => &[9, scale],
+            SQL_TYPE_DOUBLE => &[27],
+            SQL_TYPE_FLOAT => &[10],
+            SQL_TYPE_D_FLOAT => &[11],
+            SQL_TYPE_DATE => &[12],
+            SQL_TYPE_TIME => &[13],
+            SQL_TYPE_TIMESTAMP => &[35],
+            SQL_TYPE_BLOB | SQL_TYPE_ARRAY => &[9, 0],
+            SQL_TYPE_BOOLEAN => &[23],
+            SQL_TYPE_DEC64 => &[24],
+            SQL_TYPE_DEC128 => &[25],
+            SQL_TYPE_TIME_TZ => &[28],
+            SQL_TYPE_TIMESTAMP_TZ => &[29],
+            SQL_TYPE_NULL => &[14, 0, 0],
+            // Tipo sem descritor e erro claro, nunca panic nem BLR errado.
             SQL_TYPE_TIMESTAMP_TZ_EX | SQL_TYPE_TIME_TZ_EX => {
                 return Err(Error::ValueError(ValueError::new(
                     "tipo com fuso estendido nao e suportado no fetch",
                 )));
             }
-            _ => Vec::new(),
-        };
-        if !descriptor.is_empty() {
-            blr.extend(&descriptor);
-            blr.extend(vec![7, 0]);
-            continue;
-        }
-        let map = hashmap! {
-            SQL_TYPE_VARYING => vec![37, (x.sqllen & 255) as u8, (x.sqllen >> 8) as u8],
-            SQL_TYPE_TEXT => vec![14, (x.sqllen & 255) as u8, (x.sqllen >> 8) as u8],
-            SQL_TYPE_LONG => vec![8, x.sqlscale as u8],
-            SQL_TYPE_SHORT => vec![7, x.sqlscale as u8],
-            SQL_TYPE_INT64 => vec![16, x.sqlscale as u8],
-            SQL_TYPE_INT128 => vec![26, x.sqlscale as u8],
-            SQL_TYPE_QUAD => vec![9, x.sqlscale as u8],
-            SQL_TYPE_DEC_FIXED => vec![26, x.sqlscale as u8],
-            SQL_TYPE_DOUBLE => vec![27],
-            SQL_TYPE_FLOAT => vec![10],
-            SQL_TYPE_D_FLOAT => vec![11],
-            SQL_TYPE_DATE => vec![12],
-            SQL_TYPE_TIME => vec![13],
-            SQL_TYPE_TIMESTAMP => vec![35],
-            SQL_TYPE_BLOB => vec![9, 0],
-            SQL_TYPE_ARRAY => vec![9, 0],
-            SQL_TYPE_BOOLEAN => vec![23],
-            SQL_TYPE_DEC64 => vec![24],
-            SQL_TYPE_DEC128 => vec![25],
-            SQL_TYPE_TIME_TZ => vec![28],
-            SQL_TYPE_TIMESTAMP_TZ => vec![29],
-        };
-        match map.get(&x.sqltype) {
-            Some(d) => blr.extend(d),
-            None => {
+            _ => {
                 return Err(Error::ValueError(ValueError::new(
                     "tipo de coluna sem descritor BLR",
                 )));
             }
-        }
-        blr.extend(vec![7, 0]);
+        };
+        blr.extend_from_slice(descriptor);
+        blr.extend([7, 0]);
     }
-    blr.extend(vec![255, 76]);
+    blr.extend([255, 76]);
 
     Ok(blr)
 }
@@ -528,6 +489,33 @@ mod tests_cursor {
         assert!(returns_singleton(ISC_INFO_SQL_STMT_EXEC_PROCEDURE, 2));
         assert!(!returns_singleton(ISC_INFO_SQL_STMT_EXEC_PROCEDURE, 0));
         assert!(!returns_singleton(ISC_INFO_SQL_STMT_UPDATE, 2));
+    }
+
+    /// Descritor de cada tipo que o driver le (o que o servidor recebe no fetch).
+    #[test]
+    fn columns_blr_of_every_type() {
+        for (sqltype, descriptor) in [
+            (SQL_TYPE_VARYING, &[37, 44, 1][..]), (SQL_TYPE_TEXT, &[14, 44, 1]),
+            (SQL_TYPE_LONG, &[8, 254]), (SQL_TYPE_SHORT, &[7, 254]), (SQL_TYPE_INT64, &[16, 254]),
+            (SQL_TYPE_INT128, &[26, 254]), (SQL_TYPE_DEC_FIXED, &[26, 254]), (SQL_TYPE_QUAD, &[9, 254]),
+            (SQL_TYPE_DOUBLE, &[27]), (SQL_TYPE_FLOAT, &[10]), (SQL_TYPE_D_FLOAT, &[11]),
+            (SQL_TYPE_DATE, &[12]), (SQL_TYPE_TIME, &[13]), (SQL_TYPE_TIMESTAMP, &[35]),
+            (SQL_TYPE_BLOB, &[9, 0]), (SQL_TYPE_ARRAY, &[9, 0]), (SQL_TYPE_BOOLEAN, &[23]),
+            (SQL_TYPE_DEC64, &[24]), (SQL_TYPE_DEC128, &[25]), (SQL_TYPE_TIME_TZ, &[28]),
+            (SQL_TYPE_TIMESTAMP_TZ, &[29]), (SQL_TYPE_NULL, &[14, 0, 0]),
+        ] {
+            let mut x = XSQLVar::new();
+            (x.sqltype, x.sqllen, x.sqlscale) = (sqltype, 300, -2);
+            let mut expected = vec![5, 2, 4, 0, 2, 0];
+            expected.extend(descriptor);
+            expected.extend([7, 0, 255, 76]);
+            assert_eq!(columns_blr(&[x]).unwrap(), expected, "{sqltype}");
+        }
+        for sqltype in [SQL_TYPE_TIMESTAMP_TZ_EX, SQL_TYPE_TIME_TZ_EX, 1] {
+            let mut x = XSQLVar::new();
+            x.sqltype = sqltype;
+            assert!(columns_blr(&[x]).is_err());
+        }
     }
 
     #[test]

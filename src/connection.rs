@@ -795,6 +795,26 @@ pub(crate) mod tests_tx {
         server.verify();
     }
 
+    /// Coluna que o driver nao sabe pedir: o prepare funciona (da para ver as colunas) e o erro
+    /// aparece na execucao, toda vez, sem mandar nada ao servidor.
+    #[test]
+    fn an_unsupported_column_fails_at_execution_not_at_prepare() {
+        let describe = describe_one_column(ISC_INFO_SQL_STMT_SELECT, SQL_TYPE_TIMESTAMP_TZ_EX, 12);
+        let mut steps = Vec::from(prepare_steps(&describe));
+        steps.push(Step::Expect(free_request(2)));
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection();
+        {
+            let mut stmt = conn._prepare(SELECT, Some(TRANS), false).unwrap();
+            assert_eq!(stmt.column_names(), ["C"]);
+            for _ in 0..2 {
+                assert!(matches!(stmt.query(()), Err(Error::ValueError(_))));
+            }
+        }
+        drop(conn);
+        server.verify();
+    }
+
     /// Execute recusado: nao ha cursor, entao nao ha o que fechar.
     #[test]
     fn a_refused_execute_does_not_send_a_cursor_close() {
