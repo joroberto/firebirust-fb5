@@ -5,7 +5,7 @@ edition = "2021"
 description = "Demo project for firebirust-fb5 driver"
 
 [dependencies]
-firebirust = { path = ".." }
+firebirust-fb5 = { path = ".." }
 dotenv = "0.15"
 chrono = "0.4"
 chrono-tz = "0.6"

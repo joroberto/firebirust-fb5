@@ -1,13 +1,17 @@
 [package]
-name = "firebirust"
-version = "0.5.3"
+name = "firebirust-fb5"
+version = "0.7.0"
 authors = ["Hajime Nakagami <nakagami@gmail.com>"]
-description = "Firebird client library"
+description = "Firebird driver for Rust, for Firebird 3.0 to 5.0"
 license = "MIT"
-repository = "https://github.com/nakagami/firebirust"
+repository = "https://github.com/joroberto/firebirust-fb5"
 keywords = ["database", "sql"]
 categories = ["database"]
 edition = "2024"
+
+# In the code the driver keeps the name `firebirust`.
+[lib]
+name = "firebirust"
 
 [dependencies]
 num-bigint = "0.2"

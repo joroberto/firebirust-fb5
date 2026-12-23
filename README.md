@@ -44,7 +44,7 @@ Version 0.6.0 of this fork is from January 2026. The complete list is in [HISTOR
 Median in ms, on Firebird 5.0.4 over a network with about 3.5 ms of round trip, December 2026. Both versions read and wrote
 exactly the same data.
 
-| Test | 0.6.0 | Now |
+| Test | 0.6.0 | 0.7.0 |
 |------|---:|---:|
 | Read 1,000 small BLOBs | 7107 | **55** |
 | Write 10 BLOBs of 1 MB and read them back | 8465 | **1537** |
@@ -93,6 +93,8 @@ Connection:
 
 ### Upgrading from 0.6.0
 
+- The package is now called `firebirust-fb5`: in your `Cargo.toml`, the dependency line `firebirust = { ... }` becomes
+  `firebirust-fb5 = { ... }`. The code does not change: it is still `use firebirust::...`.
 - The default transaction is Read Committed. It used to be a snapshot opened with the connection: use
   `conn.hold_snapshot()` if several queries have to see the same instant.
 - Work inside `conn.transaction()` needs `trans.commit()`.
@@ -107,8 +109,10 @@ Needs Rust 1.88 or newer. Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-firebirust = { git = "https://github.com/joroberto/firebirust-fb5" }
+firebirust-fb5 = { git = "https://github.com/joroberto/firebirust-fb5" }
 ```
+
+In the code the name is `firebirust`, as in the examples below.
 
 To always build with the same version of the driver, add `rev = "<commit>"`.
 

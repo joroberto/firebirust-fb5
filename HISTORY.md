@@ -1,6 +1,9 @@
 # History - firebirust-fb5
 
-## v0.7.0 - in progress
+## v0.7.0 - 2026-12
+
+The package has its own name and version: `firebirust-fb5` 0.7.0 (`Cargo.toml` still said `firebirust` 0.5.3). In the code the
+name is still `firebirust`; in `Cargo.toml` the dependency line changes to `firebirust-fb5 = { ... }`.
 
 ### Fixes
 - Wire compression is turned on only after the whole accept frame, which the server sends uncompressed.
