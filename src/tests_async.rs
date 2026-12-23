@@ -988,6 +988,16 @@ fn an_expired_wait_leaves_the_queue() {
     assert_eq!(pool.test_waiting(), 0);
 }
 
+/// Endereco reservado (RFC 5737), que ninguem atende: sem `connect_timeout`, abrir o TCP tem o
+/// prazo das operacoes largadas, e nao o do sistema (21 s no Windows, mais de 2 min no Linux).
+#[test]
+fn opening_the_tcp_connection_has_a_deadline_even_without_connect_timeout() {
+    let started = Instant::now();
+    let opened = block_on(ConnectionAsync::connect("firebird://u:p@192.0.2.1:3050/db?socket_timeout=1"));
+    assert!(opened.is_err());
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+}
+
 /// Sem a thread de tempo o prazo nunca venceria: o pedido falha na hora, sem ficar na fila.
 #[test]
 fn without_a_clock_waiting_fails_at_once() {
