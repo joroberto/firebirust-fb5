@@ -119,6 +119,8 @@ pub struct WireProtocol {
     timezone: String,
 
     inline_blobs: InlineBlobs,
+    /// O ultimo erro foi "transacao desconhecida".
+    pub(crate) unknown_transaction: bool,
 }
 
 /// Leitor com limites do buffer de info do describe: falta de byte e `None`, nunca panic.
@@ -492,6 +494,9 @@ pub(crate) struct BatchState {
     pub(crate) message_error: Option<Error>,
 }
 
+/// O servidor nao conhece a transacao: ela ja terminou.
+const ISC_BAD_TRANS_HANDLE: u32 = 335544332;
+
 /// Falha de protocolo (servidor fora do esperado): erro comum, nunca panic.
 fn protocol_error(message: &str) -> Error {
     Error::FirebirdError(FirebirdError::new(message, 0))
@@ -529,6 +534,7 @@ impl WireProtocol {
             auth_data: None,
             timezone: option_params["timezone"].to_string(),
             inline_blobs: InlineBlobs::default(),
+            unknown_transaction: false,
             // Ja validado em `ConnParams::from_url`.
             fetch_size: option_params
                 .get("fetch_size")
@@ -537,7 +543,7 @@ impl WireProtocol {
         })
     }
 
-    pub(crate) fn stream(&self) -> &std::net::TcpStream {
+    pub(crate) fn stream(&self) -> &std::sync::Arc<std::net::TcpStream> {
         self.channel.stream()
     }
 
@@ -729,6 +735,7 @@ impl WireProtocol {
 
         let (gds_codes, sql_code, message) = self.parse_status_vector()?;
 
+        self.unknown_transaction = gds_codes.contains(&ISC_BAD_TRANS_HANDLE);
         if gds_codes.len() > 0 || sql_code != 0 {
             Err(Error::FirebirdError(FirebirdError::new(&message, sql_code)))
         } else {

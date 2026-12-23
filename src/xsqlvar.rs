@@ -24,7 +24,6 @@ use super::cellvalue::CellValue;
 use super::decfloat;
 use super::error::ValueError;
 use super::*;
-use rust_decimal;
 
 pub(crate) struct XSQLVar {
     pub sqltype: u32,

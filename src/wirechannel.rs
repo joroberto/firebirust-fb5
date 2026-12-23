@@ -27,6 +27,7 @@ use digest::Digest;
 use sha2::Sha256;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Tamanho normal do buffer de leitura (e do de bytes crus, com compressao).
@@ -35,7 +36,8 @@ const READ_BUFFER_SIZE: usize = 64 * 1024;
 const READ_BUFFER_KEEP: usize = 256 * 1024;
 
 pub struct WireChannel {
-    stream: TcpStream,
+    /// Partilhado com quem precise derruba-lo de fora (ver `worker`).
+    stream: Arc<TcpStream>,
     /// Prazo de leitura/escrita configurado na conexao (None = sem prazo); um
     /// `set_read_timeout` temporario volta para este valor, nao para "sem prazo".
     socket_timeout: Option<Duration>,
@@ -98,7 +100,7 @@ impl WireChannel {
         // CRITICAL: Disable Nagle's algorithm for low-latency operations
         stream.set_nodelay(true)?;
         Ok(WireChannel {
-            stream,
+            stream: Arc::new(stream),
             socket_timeout,
             io_failed: false,
             tolerate_timeout: false,
@@ -116,7 +118,7 @@ impl WireChannel {
         })
     }
 
-    pub(crate) fn stream(&self) -> &TcpStream {
+    pub(crate) fn stream(&self) -> &Arc<TcpStream> {
         &self.stream
     }
 
@@ -375,7 +377,7 @@ impl WireChannel {
         {
             self.sends += 1;
         }
-        let sent = (&self.stream).write_all(&self.out_buf);
+        let sent = (&*self.stream).write_all(&self.out_buf);
         self.out_buf.clear();
         self.out_buf.shrink_to(READ_BUFFER_KEEP);
         Ok(sent?)

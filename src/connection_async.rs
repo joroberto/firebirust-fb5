@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -17,7 +18,7 @@ use super::statement::{
     StatementState, column_metadata, column_names, describe_columns,
 };
 use super::transaction::TransactionOptions;
-use super::worker::{self, Handle, Pending};
+use super::worker::{self, Handle, Life, Pending};
 use super::xsqlvar::XSQLVar;
 
 /// Conexao assincrona, para qualquer runtime (tokio, async-std, smol ou nenhum).
@@ -26,9 +27,11 @@ use super::xsqlvar::XSQLVar;
 /// thread desliga do servidor sozinha; quem precisa saber que ja desligou usa [`close`](Self::close).
 ///
 /// Largar uma future no meio (um `timeout` do runtime, por exemplo) deixa a conexao pronta para o
-/// proximo comando, mas um comando com autocommit que ja tinha saido pode ter sido confirmado. Se o
-/// servidor nao responde, a operacao largada e cortada em `socket_timeout` segundos (30 sem essa
-/// opcao) e a conexao fica [`is_broken`](Self::is_broken).
+/// proximo comando. Um comando com autocommit largado e desfeito, a nao ser que o commit ja tivesse
+/// saido: ai pode ter sido confirmado. Se o servidor nao responde, a operacao largada e cortada em
+/// `socket_timeout` segundos (30 sem essa opcao) e a conexao fica [`is_broken`](Self::is_broken).
+///
+/// Sem `connect_timeout` na URL, abrir o TCP tem esse mesmo prazo por endereco.
 ///
 /// ```no_run
 /// # use firebirust::{ConnectionAsync, Error};
@@ -51,22 +54,28 @@ pub struct ConnectionAsync {
 
 impl ConnectionAsync {
     pub fn connect(conn_string: &str) -> Pending<'static, Result<ConnectionAsync, Error>> {
-        Self::open(conn_string, false)
+        Self::open(conn_string, false, |conn| conn)
     }
 
     pub fn create_database(conn_string: &str) -> Pending<'static, Result<ConnectionAsync, Error>> {
-        Self::open(conn_string, true)
+        Self::open(conn_string, true, |conn| conn)
     }
 
-    fn open(conn_string: &str, create: bool) -> Pending<'static, Result<ConnectionAsync, Error>> {
+    /// `wrap` recebe a conexao na thread dela; ver [`worker::start`].
+    pub(crate) fn open<T: Send + 'static>(
+        conn_string: &str,
+        create: bool,
+        wrap: impl FnOnce(ConnectionAsync) -> T + Send + 'static,
+    ) -> Pending<'static, Result<T, Error>> {
         let target = ConnParams::from_url(conn_string);
         Pending::new(async move {
-            let (params, options) = target?;
+            let (params, mut options) = target?;
             let limit = worker::abandon_limit(&options);
-            let open = worker::start(limit, move |life| {
-                Connection::open(params, options, create, |stream| life.publish(stream))
-            });
-            Ok(ConnectionAsync { handle: open.await?? })
+            // A abertura do TCP nao pode ser interrompida: sem prazo, uma largada prenderia a thread
+            // (e a vaga no pool) pelo tempo do sistema, de mais de 2 minutos no Linux.
+            options.entry("connect_timeout".to_owned()).or_insert_with(|| limit.as_secs().to_string());
+            let open = move |life: &Life| Connection::open(params, options, create, |stream| life.publish(stream));
+            worker::start(limit, open, |handle| wrap(ConnectionAsync { handle })).await?
         })
     }
 
@@ -115,7 +124,17 @@ impl ConnectionAsync {
 
     /// Como [`Connection::hold_snapshot`].
     pub fn hold_snapshot(&mut self) -> Pending<'_, Result<(), Error>> {
-        Pending::new(async move { self.handle.call(|worker| worker.conn.hold_snapshot()).await? })
+        Pending::new(async move {
+            let hold = self.handle.call_creating(
+                |worker| worker.conn.hold_snapshot(),
+                |held, worker| {
+                    if held.is_ok() {
+                        worker.conn.reset_default_for_pool();
+                    }
+                },
+            );
+            hold.await?
+        })
     }
 
     pub fn transaction(&mut self) -> Pending<'_, Result<TransactionAsync<'_>, Error>> {
@@ -132,21 +151,22 @@ impl ConnectionAsync {
     /// Conexao sincrona ja aberta, com o prazo de abandono dado.
     #[cfg(test)]
     pub(crate) fn for_test(conn: Connection, limit: std::time::Duration) -> ConnectionAsync {
-        crate::tests_async::block_on(Self::start_for_test(limit, move || Ok(conn))).unwrap()
+        crate::tests_async::block_on(Self::start_for_test(limit, move || Ok(conn), |conn| conn)).unwrap()
     }
 
     #[cfg(test)]
-    pub(crate) fn start_for_test(
+    pub(crate) fn start_for_test<T: Send + 'static>(
         limit: std::time::Duration,
         open: impl FnOnce() -> Result<Connection, Error> + Send + 'static,
-    ) -> Pending<'static, Result<ConnectionAsync, Error>> {
+        wrap: impl FnOnce(ConnectionAsync) -> T + Send + 'static,
+    ) -> Pending<'static, Result<T, Error>> {
         Pending::new(async move {
-            let open = worker::start(limit, move |life| {
+            let open = move |life: &Life| {
                 let conn = open()?;
                 conn.with_stream(|stream| life.publish(stream));
                 Ok(conn)
-            });
-            Ok(ConnectionAsync { handle: open.await?? })
+            };
+            worker::start(limit, open, |handle| wrap(ConnectionAsync { handle })).await?
         })
     }
 
@@ -157,10 +177,8 @@ impl ConnectionAsync {
     ) -> Pending<'static, Result<ConnectionAsync, Error>> {
         let (params, options) = ConnParams::from_url(conn_string).unwrap();
         Pending::new(async move {
-            let open = worker::start(limit, move |life| {
-                Connection::open(params, options, false, |stream| life.publish(stream))
-            });
-            Ok(ConnectionAsync { handle: open.await?? })
+            let open = move |life: &Life| Connection::open(params, options, false, |stream| life.publish(stream));
+            worker::start(limit, open, |handle| ConnectionAsync { handle }).await?
         })
     }
 }
@@ -282,17 +300,26 @@ impl StatementAsync<'_> {
         QueryMap { query: self.query(params), map: Some(f) }
     }
 
-    /// Como [`Statement::query_each`](super::Statement::query_each). `each` roda na thread da
-    /// conexao, nao na do runtime; se a future for largada, para de ser chamada e, com autocommit, a
-    /// transacao e desfeita.
-    pub fn query_each<P, F>(&mut self, params: P, each: F) -> Pending<'_, Result<QueryEnd, Error>>
+    /// Como [`Statement::query_each`](super::Statement::query_each), inclusive no `panic` de `each`,
+    /// que chega a quem espera. `each` roda na thread da conexao, nao na do runtime; se a future for
+    /// largada, para de ser chamada e, com autocommit, a transacao e desfeita.
+    pub fn query_each<P, F>(&mut self, params: P, mut each: F) -> Pending<'_, Result<QueryEnd, Error>>
     where
         P: Params,
         F: FnMut(&Row) -> Result<ControlFlow<()>, Error> + Send + 'static,
     {
         let params = params.__bind();
-        let run = self.run(move |conn, state| state.query_each(conn, params, each));
-        Pending::new(async move { run.await? })
+        let run = self.run(move |conn, state| {
+            let mut panicked = None;
+            let end = state.query_each(conn, params, |row| {
+                catch_unwind(AssertUnwindSafe(|| each(row))).unwrap_or_else(|panic| {
+                    panicked = Some(panic);
+                    Err(std::io::Error::other("panic na funcao de query_each").into()) // desfaz
+                })
+            });
+            panicked.map_or(Ok(end), Err)
+        });
+        Pending::new(async move { run.await?.unwrap_or_else(|panic| resume_unwind(panic)) })
     }
 
     /// Como [`Statement::execute_many`](super::Statement::execute_many). As linhas sao convertidas
@@ -352,7 +379,7 @@ impl StatementAsync<'_> {
 impl Drop for StatementAsync<'_> {
     fn drop(&mut self) {
         let id = self.id;
-        self.handle.later(move |worker| worker.drop_statement(id));
+        self.handle.later(move |worker| worker.drop_statement(id), |_| ());
     }
 }
 
@@ -427,7 +454,7 @@ impl Drop for TransactionAsync<'_> {
     fn drop(&mut self) {
         if !self.finished {
             let id = self.id;
-            self.handle.later(move |worker| worker.drop_transaction(id));
+            self.handle.later(move |worker| worker.drop_transaction(id), |_| ());
         }
     }
 }

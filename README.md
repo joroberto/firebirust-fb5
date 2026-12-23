@@ -383,10 +383,12 @@ hand-written `block_on` all work. The futures are `Send`, also with `&[&dyn ToSq
 Dropping a future halfway (a `tokio::time::timeout`, a `select!`) is safe:
 
 - The connection is ready for the next command. Statements and transactions nobody received are released first.
-- A command already sent may have been carried out. If it matters, use a transaction: dropping it without `commit` rolls
-  back. After an abandoned `commit`, check the database.
+- An abandoned autocommit command is rolled back, unless its commit had already been sent: then it may have been
+  confirmed. After an abandoned `commit`, check the database.
 - If the server does not answer, the abandoned operation is cut after `socket_timeout` seconds (30 without that option)
   and the connection becomes `is_broken()`. An operation someone is still waiting for is never cut by this.
+- Opening the TCP connection cannot be interrupted, so without `connect_timeout` in the URL it has that same limit per
+  address.
 
 ### Async pool
 
@@ -406,7 +408,9 @@ let task = tokio::spawn({
 ```
 
 Waiting is first come, first served, and does not block the runtime. Whatever was left open in a returned connection is
-rolled back before anyone else gets it; if the server does not confirm, the connection is discarded.
+rolled back before anyone else gets it; if the server does not confirm, the connection is discarded. A `get` dropped
+while its connection was being opened keeps the slot until it is open, and leaves it in the pool: `max_size` is never
+exceeded.
 
 ## Column Metadata (Statement Description)
 

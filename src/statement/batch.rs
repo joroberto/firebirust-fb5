@@ -387,7 +387,10 @@ impl StatementState {
             unknown: None,
             open: false,
         };
-        let sent = self.trans(conn).and_then(|trans| self.send_batch(conn, &converted, trans, &mut progress));
+        let mut sent = self.trans(conn).and_then(|trans| self.send_batch(conn, &converted, trans, &mut progress));
+        if own && sent.is_ok() {
+            sent = conn.check_interrupt();
+        }
         let how = match (own, &sent) {
             (false, _) => BatchEnd::Keep,
             (true, Ok(())) => BatchEnd::Commit,

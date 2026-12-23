@@ -5,7 +5,14 @@
 ### Fixes
 - Wire compression is turned on only after the whole accept frame, which the server sends uncompressed.
 - The cursor is always closed when reading rows or a BLOB fails; the statement can be executed again.
-- The pool discards a connection whose rollback was refused when it is returned.
+- A connection whose automatic rollback is refused is marked `is_broken()` at once, in or out of a pool: nobody else could
+  end that transaction, and the next commit could confirm its work. A transaction the server no longer knows is fine.
+- `execute_batch` with autocommit: when the commit is refused the work is rolled back (it stayed pending and went into the
+  commit of the next command).
+- A statement whose SQL is refused is freed in the server; it stayed allocated until the connection ended.
+- `affected_rows` after a failed execution is `None` (it kept the count of the previous one).
+- A statement prepared with `prepare_no_autocommit` and dropped without being executed no longer leaves the transaction
+  open.
 
 - With a server that lists a cipher without its nonce (protocols 13 to 15 on Firebird 4+), the next cipher in the list
   is used; the connection used to go on unencrypted.
@@ -25,7 +32,8 @@
 `ConnectionAsync`, `StatementAsync` and `TransactionAsync` were a second copy of the protocol, tied to `async-std` and
 without the fixes of the synchronous one. They now run the synchronous code in one thread per connection, work on any
 runtime, and the `async-std` dependency is gone. Existing code compiles unchanged. What changes:
-- Dropping a future halfway no longer corrupts the connection, and nothing is left open in the server.
+- Dropping a future halfway no longer corrupts the connection, and nothing is left open in the server. An abandoned
+  autocommit command is rolled back, unless its commit had already been sent.
 - New: `query_each`, `execute_many`, `transaction_with_options`, `prepare_no_autocommit`, `hold_snapshot`,
   `affected_rows`, `is_broken`, `close`, and the pool `ConnectionPoolAsync`.
 - Dropping a connection returns at once; its thread disconnects by itself.

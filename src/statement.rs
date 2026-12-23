@@ -39,7 +39,7 @@ pub(crate) use batch::{BatchEnd, ParamRows};
 pub use batch::{BatchError, BatchPhase, BatchSummary, BatchTransaction};
 
 pub(crate) const DSQL_CLOSE: i32 = 1;
-const DSQL_DROP: i32 = 2;
+pub(crate) const DSQL_DROP: i32 = 2;
 
 /// Column metadata information (DB-API 2.0 style description)
 #[derive(Debug, Clone)]
@@ -121,6 +121,7 @@ struct OpenCursor<'conn> {
 impl OpenCursor<'_> {
     /// Fim normal com autocommit: fecha e confirma num envio so quando da.
     fn close_and_commit(self) -> Result<(), Error> {
+        self.conn.check_interrupt()?;
         // Dai em diante o fechamento ja foi (ou o canal acabou): o `Drop` nao repete.
         let cursor = std::mem::ManuallyDrop::new(self);
         if cursor.conn.close_cursor_and_commit(cursor.stmt_handle)? {
@@ -211,6 +212,7 @@ impl StatementState {
     /// Falha de leitura e erro do chamador: nunca vira valor vazio.
     fn resolve_blob(&self, conn: &Connection, cell: &mut CellValue, trans: i32) -> Result<(), Error> {
         if let CellValue::BlobBinary(content) | CellValue::BlobText(content) = cell {
+            conn.check_interrupt()?;
             *content = conn._get_blob_segments(content, trans)?;
         }
         Ok(())
@@ -240,6 +242,7 @@ impl StatementState {
     }
 
     fn query_inner(&mut self, conn: &Connection, params: Result<Vec<BoundParam>, Error>) -> Result<Rows, Error> {
+        self.last_affected = None;
         let params = params?;
         let mut rows: VecDeque<Vec<CellValue>> = VecDeque::new();
         let mut pending = Vec::new();
@@ -328,6 +331,7 @@ impl StatementState {
         let autocommit = should_autocommit(self.autocommit, self.explicit_trans);
         // Declarado antes do cursor: sai depois dele.
         let _undo = autocommit.then(|| UndoOnDrop(conn));
+        self.last_affected = None;
         let params = params?;
         let trans = self.trans(conn)?;
         if self.explicit_trans.is_none() && !self.autocommit {
@@ -393,6 +397,7 @@ impl StatementState {
             if !end.finished || !batch.more {
                 break;
             }
+            conn.check_interrupt()?;
             batch = conn._fetch(
                 trans,
                 self.stmt_handle,
@@ -417,11 +422,11 @@ impl StatementState {
         Ok(())
     }
 
-    /// Solta o statement no servidor. Com autocommit (inclusive sem ter sido executado), a transacao
-    /// padrao que o prepare abriu nao fica aberta.
+    /// Solta o statement no servidor. A transacao padrao que o prepare abriu nao fica aberta, a nao
+    /// ser com trabalho por confirmar.
     pub(crate) fn release(&self, conn: &Connection) {
         conn._free_statement(self.stmt_handle, DSQL_DROP);
-        if should_autocommit(self.autocommit, self.explicit_trans) {
+        if self.explicit_trans.is_none() {
             conn.release_default_if_clean();
         }
     }

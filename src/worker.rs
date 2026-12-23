@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{Shutdown, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -34,9 +35,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Acorda quem espera. Chamado sempre sem trava nenhuma: isto roda codigo do runtime, que pode
+/// voltar ao driver na hora. Um `panic` dele nao pode levar junto a conexao nem quem mais espera.
+pub(crate) fn wake(waker: Option<Waker>) {
+    if let Some(waker) = waker {
+        let _ = catch_unwind(AssertUnwindSafe(|| waker.wake()));
+    }
+}
+
 /// Resposta de um metodo assincrono. Nada e enviado antes do primeiro `.await`; largada no meio, a
-/// operacao pode ou nao ter acontecido no servidor, e a conexao continua boa para o proximo
-/// comando.
+/// conexao continua boa para o proximo comando. Um comando com autocommit largado e desfeito, a nao
+/// ser que o commit ja tivesse saido: ai pode ter sido confirmado.
 #[must_use = "nada acontece sem `.await`"]
 pub struct Pending<'conn, T>(Pin<Box<dyn Future<Output = T> + Send + 'conn>>);
 
@@ -83,9 +92,19 @@ struct LifeState {
     running: u64,
     /// Prazo da chamada em curso, depois de largada.
     alarm: Option<Alarm>,
-    /// Outra ponta do mesmo socket: derruba-lo acorda a thread presa numa leitura.
-    stream: Option<TcpStream>,
+    /// O socket da conexao: derruba-lo acorda a thread presa numa leitura.
+    stream: Option<Arc<TcpStream>>,
+    /// O socket foi derrubado (ou sera, assim que abrir). Nao tem volta.
     cut: bool,
+}
+
+impl LifeState {
+    fn cut(&mut self) {
+        self.cut = true;
+        if let Some(stream) = &self.stream {
+            cut_socket(stream);
+        }
+    }
 }
 
 impl Life {
@@ -107,46 +126,58 @@ impl Life {
     }
 
     /// O TCP abriu: dai em diante uma operacao largada pode ser interrompida.
-    pub(crate) fn publish(&self, stream: &TcpStream) {
+    pub(crate) fn publish(&self, stream: &Arc<TcpStream>) {
         let mut state = lock(&self.state);
+        state.stream = Some(stream.clone());
         if state.cut {
-            cut_socket(stream);
+            state.cut();
         }
-        state.stream = stream.try_clone().ok();
     }
 
     fn begin(&self, call: u64) {
         lock(&self.state).running = call;
     }
 
-    fn end(&self) {
+    /// Trabalho que ninguem espera: ja comeca com o prazo das operacoes largadas.
+    fn begin_unattended(self: &Arc<Self>) {
+        let call = self.next_call();
+        self.begin(call);
+        self.abandon(call);
+    }
+
+    /// `false` = o socket foi derrubado, mesmo que a chamada tenha acabado sem notar.
+    fn end(&self) -> bool {
         let mut state = lock(&self.state);
         state.running = 0;
         state.alarm = None;
+        !state.cut
     }
 
     /// Ninguem mais espera a chamada. Se ela esta em curso, tem ate o prazo para acabar; se ainda
     /// esta na fila, a thread nem a comeca.
     fn abandon(self: &Arc<Self>, call: u64) {
         let mut state = lock(&self.state);
-        if state.running == call {
-            let life = Arc::downgrade(self);
-            state.alarm = Some(timer::at(Instant::now() + self.limit, move || {
-                if let Some(life) = life.upgrade() {
-                    life.cut(call);
-                }
-            }));
+        if state.running != call {
+            return;
+        }
+        // Sem `when`, o prazo e tao longe que nunca vence.
+        let Some(when) = Instant::now().checked_add(self.limit) else { return };
+        let life = Arc::downgrade(self);
+        let alarm = timer::at(when, move || {
+            if let Some(life) = life.upgrade() {
+                life.cut(call);
+            }
+        });
+        match alarm {
+            Ok(alarm) => state.alarm = Some(alarm),
+            Err(_) => state.cut(), // sem quem conte o prazo, ele vence ja
         }
     }
 
     fn cut(&self, call: u64) {
         let mut state = lock(&self.state);
-        if state.running != call {
-            return;
-        }
-        state.cut = true;
-        if let Some(stream) = &state.stream {
-            cut_socket(stream);
+        if state.running == call {
+            state.cut();
         }
     }
 }
@@ -195,8 +226,8 @@ impl<T> Filler<T> {
         }
         let previous = std::mem::replace(&mut *outcome, Outcome::Ready(value));
         drop(outcome);
-        if let Outcome::Waiting(Some(waker)) = previous {
-            waker.wake();
+        if let Outcome::Waiting(waker) = previous {
+            wake(waker);
         }
         None
     }
@@ -210,9 +241,7 @@ impl<T> Drop for Filler<T> {
             self.life.broken.store(true, Ordering::SeqCst);
             *outcome = Outcome::Lost;
             drop(outcome);
-            if let Some(waker) = waker {
-                waker.wake();
-            }
+            wake(waker);
         }
     }
 }
@@ -258,10 +287,13 @@ impl<T: Send + 'static> Future for Call<T> {
         if let Some(launch) = self.launch.take() {
             launch(Filler { slot: self.slot.clone(), life: self.life.clone() });
         }
+        // Copiar e soltar um aviso tambem roda codigo do runtime: fora da trava.
+        let waker = context.waker().clone();
         let mut outcome = lock(&self.slot.outcome);
         match std::mem::replace(&mut *outcome, Outcome::Gone) {
-            Outcome::Waiting(_) => {
-                *outcome = Outcome::Waiting(Some(context.waker().clone()));
+            Outcome::Waiting(_previous) => {
+                *outcome = Outcome::Waiting(Some(waker));
+                drop(outcome);
                 Poll::Pending
             }
             Outcome::Ready(value) => Poll::Ready(Ok(value)),
@@ -283,7 +315,7 @@ impl<T: Send + 'static> Drop for Call<T> {
                 // Pronto e nunca retirado: a limpeza entra na fila antes de quem chamou poder pedir
                 // outra coisa a conexao, que esta chamada ainda tem emprestada.
                 if let Some((queue, discard)) = self.discard.take() {
-                    let _ = queue.send(Box::new(move |worker| discard(value, worker)));
+                    let _ = queue.send(Box::new(move |worker| worker.unattended(|worker| discard(value, worker))));
                 }
             }
             Outcome::Lost | Outcome::Gone => {}
@@ -316,51 +348,60 @@ impl Handle {
     ) -> Call<T> {
         let queue = self.queue.clone();
         Call::new(self.life.clone(), Some((self.queue.clone(), discard)), move |filler, number| {
-            let life = filler.life.clone();
             let job: Job = Box::new(move |worker| {
-                life.begin(number);
-                if !filler.abandoned() {
+                worker.life.begin(number);
+                let value = (!filler.abandoned()).then(|| {
                     worker.conn.interrupted = filler.slot.abandoned.clone();
                     let value = operation(worker);
                     worker.conn.interrupted = Arc::default();
-                    // Antes do aviso: quem recebe a resposta ja encontra `is_broken` certo.
-                    life.broken.store(worker.conn.is_broken(), Ordering::SeqCst);
-                    if let Some(orphan) = filler.fill(value) {
-                        discard(orphan, worker);
-                    }
+                    value
+                });
+                // Antes do aviso: quem recebe a resposta ja encontra `is_broken` certo.
+                worker.end_call();
+                if let Some(orphan) = value.and_then(|value| filler.fill(value)) {
+                    worker.unattended(|worker| discard(orphan, worker));
                 }
-                life.end();
             });
             // Thread ja encerrada: o pedido volta e e solto, o que avisa quem espera.
             let _ = queue.send(job);
         })
     }
 
-    /// Limpeza sem resposta, na ordem da fila.
-    pub(crate) fn later(&self, cleanup: impl FnOnce(&mut Worker) + Send + 'static) {
-        let _ = self.queue.send(Box::new(cleanup));
+    /// Limpeza sem resposta, na ordem da fila e com prazo. `then` recebe se a conexao ainda serve.
+    pub(crate) fn later(
+        &self,
+        cleanup: impl FnOnce(&mut Worker) + Send + 'static,
+        then: impl FnOnce(bool) + Send + 'static,
+    ) {
+        let _ = self.queue.send(Box::new(move |worker| {
+            worker.unattended(cleanup);
+            then(!worker.conn.is_broken());
+        }));
     }
 }
 
-/// Abre uma conexao na thread dela. `open` recebe onde publicar o socket assim que o TCP abrir.
-pub(crate) fn start(
+/// Abre uma conexao na thread dela. `open` recebe onde publicar o socket assim que o TCP abrir. O
+/// resultado e o que `wrap` fizer da conexao; se ninguem mais o espera, e solto.
+pub(crate) fn start<T: Send + 'static>(
     limit: Duration,
     open: impl FnOnce(&Life) -> Result<Connection, Error> + Send + 'static,
-) -> Call<Result<Handle, Error>> {
+    wrap: impl FnOnce(Handle) -> T + Send + 'static,
+) -> Call<Result<T, Error>> {
     let life = Life::new(limit);
     Call::new(life.clone(), None, move |filler, number| {
         // Sem thread, o pedido e solto junto com a funcao, o que avisa quem espera.
         let _ = thread::Builder::new()
             .name("firebirust".into())
-            .spawn(move || serve(life, number, open, filler));
+            .spawn(move || serve(life, number, open, wrap, filler));
     })
 }
 
-fn serve(
+fn serve<T>(
     life: Arc<Life>,
     number: u64,
     open: impl FnOnce(&Life) -> Result<Connection, Error>,
-    filler: Filler<Result<Handle, Error>>,
+    wrap: impl FnOnce(Handle) -> T,
+    filler: Filler<Result<T, Error>>,
 ) {
     let _ending = Ending(life.clone());
     life.begin(number);
@@ -370,31 +411,52 @@ fn serve(
     let conn = match open(&life) {
         Ok(conn) => conn,
         Err(e) => {
+            drop(wrap); // a vaga do pool volta antes de quem espera ver o erro
             filler.fill(Err(e));
             return;
         }
     };
     let (queue, jobs) = mpsc::channel::<Job>();
-    let mut worker = Worker { conn, statements: HashMap::new(), transactions: HashMap::new(), last_id: 0 };
-    // Se ninguem mais espera a conexao, a fila fecha aqui mesmo e o laco nem comeca.
-    drop(filler.fill(Ok(Handle { queue, life: life.clone() })));
-    life.end();
+    let mut worker =
+        Worker { conn, life: life.clone(), statements: HashMap::new(), transactions: HashMap::new(), last_id: 0 };
+    worker.end_call();
+    // Se ninguem mais espera a conexao e ela nao vai para um pool, a fila fecha aqui mesmo e o laco
+    // nem comeca.
+    drop(filler.fill(Ok(wrap(Handle { queue, life: life.clone() }))));
     for job in jobs {
         job(&mut worker);
         life.broken.store(worker.conn.is_broken(), Ordering::SeqCst);
     }
+    life.begin_unattended();
+    drop(worker); // desliga do servidor
+    life.end();
 }
 
 /// O que a thread guarda. Statements e transacoes sao conhecidos do lado de fora por numeros que
 /// nunca se repetem (os handles do servidor se repetem).
 pub(crate) struct Worker {
     pub(crate) conn: Connection,
+    life: Arc<Life>,
     statements: HashMap<u64, StatementState>,
     transactions: HashMap<u64, i32>,
     last_id: u64,
 }
 
 impl Worker {
+    fn end_call(&mut self) {
+        if !self.life.end() {
+            self.conn.mark_broken();
+        }
+        self.life.broken.store(self.conn.is_broken(), Ordering::SeqCst);
+    }
+
+    /// Trabalho que ninguem espera, com o prazo das operacoes largadas.
+    fn unattended(&mut self, work: impl FnOnce(&mut Worker)) {
+        self.life.begin_unattended();
+        work(self);
+        self.end_call();
+    }
+
     fn next_id(&mut self) -> u64 {
         self.last_id += 1;
         self.last_id
@@ -445,25 +507,20 @@ impl Worker {
 
     /// Transacao solta sem commit nem rollback; ja encerrada, nada.
     pub(crate) fn drop_transaction(&mut self, id: u64) {
-        if let Some(handle) = self.transactions.get(&id)
-            && self.conn.drop_transaction(*handle)
-        {
-            self.transactions.remove(&id);
+        if let Some(handle) = self.transactions.remove(&id) {
+            self.conn.drop_transaction(handle);
         }
     }
 
-    /// Solta tudo o que ficou aberto. `false` = nao deu para confirmar: a conexao nao serve mais.
-    pub(crate) fn reset(&mut self) -> bool {
+    /// Solta tudo o que ficou aberto. O que nao der para confirmar inutiliza a conexao.
+    pub(crate) fn reset(&mut self) {
         for (_, statement) in self.statements.drain() {
             statement.release(&self.conn);
         }
         for (_, handle) in self.transactions.drain() {
-            if !self.conn.drop_transaction(handle) {
-                self.conn.mark_broken();
-            }
+            self.conn.drop_transaction(handle);
         }
         self.conn.reset_default_for_pool();
-        !self.conn.is_broken()
     }
 }
 
@@ -489,9 +546,41 @@ mod tests {
         let life = Life::new(Duration::ZERO);
         life.begin(2);
         life.cut(1);
-        assert!(!lock(&life.state).cut);
-        life.cut(2);
-        assert!(lock(&life.state).cut);
+        assert!(life.end());
+        life.begin(3);
+        life.cut(3);
+        assert!(!life.end());
+    }
+
+    /// Sem a thread de tempo ninguem contaria o prazo: ele vence na hora.
+    #[test]
+    fn without_a_clock_the_abandoned_call_is_cut_at_once() {
+        timer::tests::NO_THREAD.set(true);
+        let life = Life::new(Duration::from_secs(60));
+        life.begin(1);
+        life.abandon(1);
+        assert!(!life.end());
+    }
+
+    /// `panic` na thread da conexao e, por cima, no aviso: o programa nao pode ser abortado.
+    #[test]
+    fn a_waker_that_panics_during_a_panic_does_not_abort_the_program() {
+        struct Panics;
+        impl Wake for Panics {
+            fn wake(self: Arc<Self>) {
+                panic!("de proposito (teste): aviso");
+            }
+        }
+        let life = Life::new(Duration::ZERO);
+        let slot = Arc::new(Slot::<()> { outcome: Mutex::new(Outcome::Waiting(None)), abandoned: Arc::default() });
+        *lock(&slot.outcome) = Outcome::Waiting(Some(Waker::from(Arc::new(Panics))));
+        let filler = Filler { slot: slot.clone(), life };
+        let thread = thread::spawn(move || {
+            let _filler = filler;
+            panic!("de proposito (teste): thread");
+        });
+        assert!(thread.join().is_err());
+        assert!(matches!(*lock(&slot.outcome), Outcome::Lost));
     }
 
     /// Quem acorda com a thread perdida ja encontra a conexao marcada como quebrada.

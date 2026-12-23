@@ -21,8 +21,6 @@
 // SOFTWARE.
 use rust_decimal::Decimal;
 
-use super::*;
-
 use super::error::ValueError;
 
 fn dpd_bit_to_int(dpd: u16, mask: u16) -> u16 {

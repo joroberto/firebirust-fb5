@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::conn_params::ConnParams;
 use super::error::Error;
 use super::params::Params;
-use super::statement::{BatchEnd, BoundParam, DSQL_CLOSE, Statement, StatementState};
+use super::statement::{BatchEnd, BoundParam, DSQL_CLOSE, DSQL_DROP, Statement, StatementState};
 use super::transaction::*;
 use super::wireprotocol::*;
 use super::xsqlvar::XSQLVar;
@@ -70,7 +70,7 @@ impl Connection {
         mut conn_params: ConnParams,
         conn_options: HashMap<String, String>,
         create: bool,
-        connected: impl FnOnce(&std::net::TcpStream),
+        connected: impl FnOnce(&Arc<std::net::TcpStream>),
     ) -> Result<Connection, Error> {
         let mut wp = WireProtocol::new(&conn_params, &conn_options)?;
         connected(wp.stream());
@@ -119,8 +119,8 @@ impl Connection {
         }
     }
 
-    /// Quem pediu a operacao em curso desistiu dela? Conferido entre lotes e entre linhas, nunca no
-    /// meio de uma resposta.
+    /// Quem pediu a operacao em curso desistiu dela? Conferido entre lotes, entre linhas e antes do
+    /// commit do autocommit, nunca no meio de uma resposta.
     pub(crate) fn check_interrupt(&self) -> Result<(), Error> {
         if self.interrupted.load(Ordering::Relaxed) {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "operacao abandonada").into());
@@ -164,6 +164,7 @@ impl Connection {
         if self.held.get() {
             return Ok(());
         }
+        self.check_interrupt()?;
         self.end_default(true)
     }
 
@@ -179,35 +180,46 @@ impl Connection {
 
     /// Caminho de erro/descarte de um statement com autocommit: se a transacao padrao esta aberta
     /// e SEM trabalho pendente (nem snapshot mantido), desfaz-a para a conexao nao ficar ociosa com
-    /// ela aberta. Melhor esforco.
+    /// ela aberta.
     pub(crate) fn release_default_if_clean(&self) {
-        if self.trans_handle.get() < 0 || self.dirty.get() || self.held.get() {
-            return;
-        }
-        if self.wp.borrow().channel_failed() {
+        if self.trans_handle.get() < 0 || self.has_pending_work() || self.is_broken() {
             return;
         }
         self.wp.borrow_mut().begin_leftovers();
-        let _ = self.end_default(false);
-        self.wp.borrow_mut().end_cleanup();
+        self.undo_default();
+    }
+
+    fn undo_default(&self) {
+        if self.undo(self.trans_handle.get()) {
+            self.trans_handle.set(-1);
+        }
+    }
+
+    /// Rollback que ninguem pediu, com o prazo ja escolhido; `true` = a transacao acabou. Recusado,
+    /// ninguem mais a encerraria: a conexao e inutilizada, e ao solta-la o servidor desfaz.
+    fn undo(&self, trans_handle: i32) -> bool {
+        let mut wp = self.wp.borrow_mut();
+        let ended = match wp.op_rollback(trans_handle).and_then(|_| wp.op_response_end()) {
+            Ok(_) => true,
+            Err(Error::FirebirdError(_)) => wp.unknown_transaction,
+            Err(_) => false,
+        };
+        if !ended {
+            wp.mark_channel_failed();
+        }
+        wp.end_cleanup();
+        ended
     }
 
     /// Ao devolver ao pool: o que sobrou na transacao padrao e abandonado (rollback).
     pub(crate) fn reset_default_for_pool(&self) {
-        if self.trans_handle.get() < 0 || self.wp.borrow().channel_failed() {
+        if self.trans_handle.get() < 0 || self.is_broken() {
             return;
         }
         self.held.set(false);
         self.dirty.set(false);
-        // Rollback recusado: a transacao antiga segue aberta aqui. A conexao e descartada; soltar
-        // o canal faz o servidor desfazer.
         self.wp.borrow_mut().begin_cleanup();
-        let ended = self.end_default(false);
-        let mut wp = self.wp.borrow_mut();
-        match ended {
-            Ok(()) => wp.end_cleanup(),
-            Err(_) => wp.mark_channel_failed(),
-        }
+        self.undo_default();
     }
 
     #[cfg(test)]
@@ -265,16 +277,15 @@ impl Connection {
             wp.op_exec_immediate(handle, query)
                 .and_then(|_| wp.op_response().map(|_| ()))
         };
-        if let Err(e) = executed {
-            if trans.is_none() {
-                self.release_default_if_clean();
-            }
-            return Err(e);
+        if trans.is_some() {
+            return executed;
         }
-        if trans.is_none() {
-            self.finish_autocommit()?;
+        // Commit recusado: sem o rollback, o que foi gravado iria no commit do proximo comando.
+        let ended = executed.and_then(|_| self.finish_autocommit());
+        if ended.is_err() {
+            self.release_default_if_clean();
         }
-        Ok(())
+        ended
     }
 
     pub fn execute_batch(&mut self, query: &str) -> Result<(), Error> {
@@ -336,9 +347,18 @@ impl Connection {
                 }
             }
         }
-        let (_, _, buf) = wp.op_response()?;
-        let (stmt_type, xsqlda) = wp.parse_xsqlda(&buf, stmt_handle)?;
-        Ok((stmt_handle, stmt_type, xsqlda))
+        let described = wp.op_response().and_then(|(_, _, buf)| wp.parse_xsqlda(&buf, stmt_handle));
+        if described.is_err() && !wp.channel_failed() {
+            // O servidor guarda o statement alocado mesmo sem conseguir prepara-lo.
+            if (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
+                wp.pack_free_statement(stmt_handle, DSQL_DROP); // vai com o proximo pedido
+                wp.lazy_response_count += 1;
+            } else {
+                drop(wp);
+                self._free_statement(stmt_handle, DSQL_DROP);
+            }
+        }
+        described.map(|(stmt_type, xsqlda)| (stmt_handle, stmt_type, xsqlda))
     }
 
     pub fn execute<P: Params>(&mut self, query: &str, params: P) -> Result<(), Error> {
@@ -561,15 +581,20 @@ impl Connection {
         if wp.channel_failed() {
             return;
         }
+        let lazy = (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND;
+        if !lazy {
+            wp.begin_cleanup();
+        }
         // Silently ignore errors during cleanup - Drop implementations should never panic
         if let Ok(()) = wp.op_free_statement(stmt_handle, drop_type) {
-            if (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
+            if lazy {
                 wp.lazy_response_count += 1;
             } else {
-                wp.begin_cleanup();
                 let _ = wp.op_response();
-                wp.end_cleanup();
             }
+        }
+        if !lazy {
+            wp.end_cleanup();
         }
     }
 
@@ -638,18 +663,14 @@ impl Connection {
     }
 
     // methods for Transaction
-    /// `true` = o servidor confirmou o rollback.
-    pub(crate) fn drop_transaction(&self, trans_handle: i32) -> bool {
-        let mut wp = self.wp.borrow_mut();
+    /// Transacao solta sem commit nem rollback.
+    pub(crate) fn drop_transaction(&self, trans_handle: i32) {
         // Canal que ja falhou: nada a enviar nem a esperar (antes: mais um prazo inteiro).
-        if wp.channel_failed() {
-            return false;
+        if self.is_broken() {
+            return;
         }
-        wp.begin_cleanup();
-        // Silently ignore errors during cleanup - Drop implementations should never panic
-        let ended = wp.op_rollback(trans_handle).and_then(|_| wp.op_response_end()).is_ok();
-        wp.end_cleanup();
-        ended
+        self.wp.borrow_mut().begin_cleanup();
+        self.undo(trans_handle);
     }
 
     /// Desliga do servidor e espera a resposta. A conexao acaba aqui, com ou sem ela.
@@ -667,7 +688,7 @@ impl Connection {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_stream(&self, use_it: impl FnOnce(&std::net::TcpStream)) {
+    pub(crate) fn with_stream(&self, use_it: impl FnOnce(&Arc<std::net::TcpStream>)) {
         use_it(self.wp.borrow().stream());
     }
 
@@ -758,7 +779,7 @@ pub(crate) mod tests_tx {
         // so a resposta do exec_immediate; nenhum commit/commit_retaining sai
         let mut bytes = response(0, &[]);
         bytes.extend(response(9, &[]));
-        let mut conn = connection(bytes);
+        let conn = connection(bytes);
         conn._execute_batch("CREATE TABLE T (A INTEGER)", Some(77)).unwrap();
         assert_eq!(conn.trans_handle.get(), -1);
         assert_eq!(conn.wp.borrow_mut().op_response().unwrap().0, 9);
@@ -1141,14 +1162,12 @@ pub(crate) mod tests_tx {
                 ]);
                 let server = FakeServer::new(steps);
                 let mut conn = server.connection();
-                let (mut trans, mut autocommit) = (None, true);
-                if case == "explicita" {
-                    (trans, autocommit) = (Some(TRANS), false);
-                } else {
+                let trans = (case == "explicita").then_some(TRANS);
+                let autocommit = !matches!(case, "explicita" | "sem autocommit");
+                if trans.is_none() {
                     conn.test_set_default(TRANS);
                     conn.held.set(case == "snapshot");
                     conn.dirty.set(case == "pendente");
-                    autocommit = case != "sem autocommit";
                 }
                 let result = conn
                     ._prepare(SELECT, trans, autocommit)
@@ -1692,10 +1711,11 @@ pub(crate) mod tests_tx {
 
     #[test]
     fn failed_prepare_or_execute_does_not_leave_the_default_transaction_open() {
-        // execute(): o prepare falha (erro SQL); rollback; sentinela
+        // execute(): o prepare falha (erro SQL); statement solto; rollback; sentinela
         let mut bytes = response(11, &[]);
         bytes.extend(response(5, &[]));
         bytes.extend(response(0, &gds_error()));
+        bytes.extend(response(0, &[])); // free_statement
         bytes.extend(response(0, &[])); // rollback
         bytes.extend(response(9, &[]));
         let mut conn = connection(bytes);
@@ -1706,6 +1726,7 @@ pub(crate) mod tests_tx {
         let mut bytes = response(11, &[]);
         bytes.extend(response(5, &[]));
         bytes.extend(response(0, &gds_error()));
+        bytes.extend(response(0, &[])); // free_statement
         bytes.extend(response(0, &[]));
         bytes.extend(response(9, &[]));
         let mut conn = connection(bytes);
@@ -1757,6 +1778,90 @@ pub(crate) mod tests_tx {
         conn.release_default_if_clean();
         assert_eq!(conn.test_default_handle(), -1);
         assert_eq!(conn.wp.borrow_mut().op_response().unwrap().0, 9);
+    }
+
+    /// Rollback automatico recusado: ninguem mais encerraria a transacao, e o proximo comando podia
+    /// confirmar o que ela gravou ou esperar por uma trava dela. A conexao acaba. Transacao que o
+    /// servidor ja nao conhece (um COMMIT mandado como texto) nao e problema.
+    #[test]
+    fn a_refused_automatic_rollback_ends_the_connection() {
+        let refused = gds_error();
+        let unknown = join(&[u32b(ISC_ARG_GDS), u32b(335544332)]);
+        for (answer, broken) in [(&refused, true), (&unknown, false)] {
+            let bytes = join(&[response(11, &[]), response(0, answer), response(9, &[])]);
+            let mut conn = connection(bytes.clone());
+            drop(conn.transaction().unwrap());
+            assert_eq!(conn.is_broken(), broken, "transacao explicita");
+
+            let conn = connection(bytes);
+            conn.default_trans().unwrap();
+            conn.release_default_if_clean();
+            assert_eq!(conn.is_broken(), broken, "transacao padrao");
+            assert!(broken || conn.test_default_handle() == -1);
+        }
+    }
+
+    /// Commit recusado no `execute_batch`: o que ele gravou nao pode ir no commit do proximo.
+    #[test]
+    fn a_refused_commit_after_execute_batch_is_rolled_back() {
+        let steps = vec![
+            Step::Expect(begin_request()),
+            Step::Send(response(TRANS as u32, &[])),
+            Step::Skip,
+            Step::Send(response(0, &[])),
+            Step::Expect(join(&[u32b(OP_COMMIT), u32b(TRANS as u32)])),
+            Step::Send(response(0, &gds_error())),
+            Step::Expect(join(&[u32b(OP_ROLLBACK), u32b(TRANS as u32)])),
+            Step::Send(response(0, &[])),
+        ];
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection();
+        assert!(conn.execute_batch("INSERT INTO T VALUES (1)").is_err());
+        assert_eq!(conn.test_default_handle(), -1);
+        drop(conn);
+        server.verify();
+    }
+
+    /// SQL recusado no prepare: o statement que o servidor ja tinha alocado e solto.
+    #[test]
+    fn a_failed_prepare_frees_the_statement() {
+        let steps = vec![
+            Step::Expect(begin_request()),
+            Step::Send(response(TRANS as u32, &[])),
+            Step::Skip,
+            Step::Send(join(&[response(STMT, &[]), response(0, &gds_error())])),
+            Step::Expect(join(&[
+                u32b(OP_FREE_STATEMENT), u32b(STMT), u32b(2), u32b(OP_ROLLBACK), u32b(TRANS as u32),
+            ])),
+            Step::Send(join(&[response(0, &[]), response(0, &[])])),
+        ];
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection();
+        assert!(conn.prepare("BAD SQL").is_err());
+        assert_eq!(conn.test_default_handle(), -1);
+        drop(conn);
+        server.verify();
+    }
+
+    /// Execucao que falha nao deixa a contagem da anterior.
+    #[test]
+    fn a_failed_execution_forgets_the_previous_row_count() {
+        let mut bytes = response(11, &[]);
+        bytes.extend(response(5, &[]));
+        bytes.extend(response_buf(0, &describe_of(ISC_INFO_SQL_STMT_UPDATE), &[]));
+        let too_long = "x".repeat(70_000);
+        for each in [false, true] {
+            let mut conn = connection(bytes.clone());
+            let mut stmt = conn.prepare("UPDATE T SET A=?").unwrap();
+            assert_eq!(stmt.affected_rows(), Some(0));
+            let failed = if each {
+                stmt.query_each((&too_long[..],), |_| unreachable!()).is_err()
+            } else {
+                stmt.query((&too_long[..],)).is_err()
+            };
+            assert!(failed);
+            assert_eq!(stmt.affected_rows(), None, "query_each={each}");
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::{io, thread};
 use std::time::Instant;
 
 type Key = (Instant, u64);
@@ -13,9 +13,12 @@ struct Schedule {
     actions: BTreeMap<Key, Box<dyn FnOnce() + Send>>,
     next: u64,
     running: bool,
+    /// Quando a thread acorda sozinha; `None` = so se for chamada.
+    wakes_at: Option<Instant>,
 }
 
-static SCHEDULE: Mutex<Schedule> = Mutex::new(Schedule { actions: BTreeMap::new(), next: 0, running: false });
+static SCHEDULE: Mutex<Schedule> =
+    Mutex::new(Schedule { actions: BTreeMap::new(), next: 0, running: false, wakes_at: None });
 static CHANGED: Condvar = Condvar::new();
 
 fn schedule() -> MutexGuard<'static, Schedule> {
@@ -26,16 +29,24 @@ fn schedule() -> MutexGuard<'static, Schedule> {
 pub(crate) struct Alarm(Key);
 
 /// Roda `action` na thread de tempo quando chegar `when`. Ela tem de ser rapida e nao bloquear.
-pub(crate) fn at(when: Instant, action: impl FnOnce() + Send + 'static) -> Alarm {
+/// Erro = o sistema nao deu a thread: o prazo nunca venceria.
+pub(crate) fn at(when: Instant, action: impl FnOnce() + Send + 'static) -> io::Result<Alarm> {
+    #[cfg(test)]
+    if tests::NO_THREAD.get() {
+        return Err(io::ErrorKind::OutOfMemory.into());
+    }
     let mut schedule = schedule();
+    if !schedule.running {
+        thread::Builder::new().name("firebirust-tempo".into()).spawn(run)?;
+        schedule.running = true;
+    }
     let key = (when, schedule.next);
     schedule.next += 1;
     schedule.actions.insert(key, Box::new(action));
-    if !schedule.running {
-        schedule.running = thread::Builder::new().name("firebirust-tempo".into()).spawn(run).is_ok();
+    if schedule.wakes_at.is_none_or(|wakes_at| when < wakes_at) {
+        CHANGED.notify_one();
     }
-    CHANGED.notify_one();
-    Alarm(key)
+    Ok(Alarm(key))
 }
 
 impl Drop for Alarm {
@@ -49,7 +60,8 @@ fn run() {
     let mut waiting = schedule();
     loop {
         let now = Instant::now();
-        waiting = match waiting.actions.first_key_value().map(|(key, _)| key.0) {
+        waiting.wakes_at = waiting.actions.first_key_value().map(|(key, _)| key.0);
+        waiting = match waiting.wakes_at {
             None => CHANGED.wait(waiting).unwrap_or_else(PoisonError::into_inner),
             Some(when) if when > now => {
                 CHANGED.wait_timeout(waiting, when - now).unwrap_or_else(PoisonError::into_inner).0
@@ -68,10 +80,16 @@ fn run() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    thread_local! {
+        /// Nesta thread, `at` falha como se o sistema nao desse a thread de tempo.
+        pub(crate) static NO_THREAD: Cell<bool> = const { Cell::new(false) };
+    }
 
     #[test]
     fn actions_run_in_order_of_time_and_a_dropped_one_never_runs() {
@@ -79,7 +97,7 @@ mod tests {
         let start = Instant::now();
         let after = |ms: u64, name: &'static str| {
             let sender = sender.clone();
-            at(start + Duration::from_millis(ms), move || sender.send((name, start.elapsed())).unwrap())
+            at(start + Duration::from_millis(ms), move || sender.send((name, start.elapsed())).unwrap()).unwrap()
         };
         let _late = after(90, "c");
         let _panics = at(start + Duration::from_millis(20), || panic!("de proposito (teste)"));

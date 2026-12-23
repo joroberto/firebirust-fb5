@@ -19,6 +19,34 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+/// Um aviso que faz o que o teste mandar ao ser chamado e ao ser solto.
+struct Meddler {
+    on_wake: Box<dyn Fn() + Send + Sync>,
+    on_drop: Box<dyn Fn() + Send + Sync>,
+}
+impl Wake for Meddler {
+    fn wake(self: Arc<Self>) {
+        (self.on_wake)();
+    }
+}
+impl Drop for Meddler {
+    fn drop(&mut self) {
+        (self.on_drop)();
+    }
+}
+fn meddler(on_wake: impl Fn() + Send + Sync + 'static, on_drop: impl Fn() + Send + Sync + 'static) -> Waker {
+    Waker::from(Arc::new(Meddler { on_wake: Box::new(on_wake), on_drop: Box::new(on_drop) }))
+}
+/// Reprova em vez de travar.
+fn without_blocking(what: &str, work: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        work();
+        let _ = done.send(());
+    });
+    assert!(finished.recv_timeout(Duration::from_secs(5)).is_ok(), "travou: {what}");
+}
+
 struct Unpark(Thread);
 impl Wake for Unpark {
     fn wake(self: Arc<Self>) {
@@ -295,7 +323,8 @@ fn an_abandoned_commit_that_was_confirmed_is_not_rolled_back() {
     server.verify();
 }
 
-/// Comando largado antes de a thread chegar nele: nao e enviado.
+/// Largado depois de sair e antes do commit: desfeito. Largado antes de a thread chegar nele: nem
+/// e enviado.
 #[test]
 fn a_command_abandoned_in_the_queue_is_never_sent() {
     let steps = vec![
@@ -304,7 +333,7 @@ fn a_command_abandoned_in_the_queue_is_never_sent() {
         Step::Send(response(TRANS as u32, &[])),
         Step::Expect(immediate(TRANS, "A")),
         Step::Send(ok(1)),
-        Step::Expect(end(OP_COMMIT)),
+        Step::Expect(end(OP_ROLLBACK)),
         Step::Send(ok(1)),
     ];
     let server = FakeServer::new(steps);
@@ -312,7 +341,7 @@ fn a_command_abandoned_in_the_queue_is_never_sent() {
     let mut first = conn.execute_batch("A");
     assert!(poll_once(&mut first).is_pending());
     thread::sleep(Duration::from_millis(40));
-    drop(first); // ja saiu: vai ate o fim
+    drop(first);
     let mut second = conn.execute_batch("DROP TABLE T");
     assert!(poll_once(&mut second).is_pending());
     drop(second);
@@ -382,34 +411,127 @@ fn query_each_delivers_the_rows_and_stops_calling_when_abandoned() {
     drop(conn);
     server.verify();
 
-    // largada na 3a linha: a funcao nao e mais chamada e nada e confirmado
-    let server = FakeServer::new(read(OP_ROLLBACK));
+    // largada numa linha, inclusive a ultima: a funcao nao e mais chamada e nada e confirmado
+    for abandoned_at in [3, 50] {
+        let server = FakeServer::new(read(OP_ROLLBACK));
+        let mut conn = connect(&server);
+        let mut stmt = block_on(conn.prepare(SQL)).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let (counter, gate) = (calls.clone(), release.clone());
+        let mut reading = stmt.query_each((), move |_| {
+            if counter.fetch_add(1, Ordering::SeqCst) + 1 == abandoned_at {
+                while !gate.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(ControlFlow::Continue(()))
+        });
+        assert!(poll_once(&mut reading).is_pending());
+        wait_for("a linha", || calls.load(Ordering::SeqCst) == abandoned_at);
+        drop(reading);
+        release.store(true, Ordering::SeqCst);
+        drop(stmt);
+        drop(conn);
+        server.verify();
+        assert_eq!(calls.load(Ordering::SeqCst), abandoned_at);
+    }
+}
+
+/// Lote largado antes do commit: tudo ou nada, entao nada.
+#[test]
+fn an_abandoned_execute_many_is_undone() {
+    let mut insert = vec![ISC_INFO_SQL_STMT_TYPE, 4, 0];
+    insert.extend(ISC_INFO_SQL_STMT_INSERT.to_le_bytes());
+    insert.push(ISC_INFO_END);
+    let mut steps = prepared(true, ISC_INFO_SQL_STMT_INSERT);
+    steps[3] = Step::Send(join(&[response(STMT, &[]), response_buf(0, &insert, &[])]));
+    steps.extend([
+        Step::Skip, // execute + contagem
+        Step::Pause(Duration::from_millis(100)),
+        Step::Send(ok(2)),
+        Step::Expect(end(OP_ROLLBACK)),
+        Step::Send(ok(1)),
+        Step::Expect(free(2)),
+    ]);
+    let server = FakeServer::new(steps);
     let mut conn = connect(&server);
     let mut stmt = block_on(conn.prepare(SQL)).unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let release = Arc::new(AtomicBool::new(false));
-    let (counter, gate) = (calls.clone(), release.clone());
-    let mut reading = stmt.query_each((), move |_| {
-        if counter.fetch_add(1, Ordering::SeqCst) == 2 {
-            while !gate.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    });
-    assert!(poll_once(&mut reading).is_pending());
-    wait_for("3a linha", || calls.load(Ordering::SeqCst) == 3);
-    drop(reading);
-    release.store(true, Ordering::SeqCst);
+    let mut batch = stmt.execute_many([(1,)]);
+    assert!(poll_once(&mut batch).is_pending());
+    thread::sleep(Duration::from_millis(40));
+    drop(batch);
     drop(stmt);
     drop(conn);
     server.verify();
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 
-/// `panic` na funcao: quem espera recebe erro, a conexao fica inutilizada e nada trava.
+/// Consulta largada cujas linhas trazem BLOBs por buscar: nenhum e buscado.
 #[test]
-fn a_panic_on_the_connection_thread_reaches_the_caller_as_an_error() {
+fn an_abandoned_query_does_not_fetch_the_blobs() {
+    let blob = crate::connection::tests_tx::describe_one_column(ISC_INFO_SQL_STMT_SELECT, SQL_TYPE_BLOB, 8);
+    let mut steps = prepared(true, ISC_INFO_SQL_STMT_SELECT);
+    steps[3] = Step::Send(join(&[response(STMT, &[]), response_buf(0, &blob, &[])]));
+    let row = |id: u8| join(&[u32b(OP_FETCH_RESPONSE), u32b(0), u32b(1), u32b(0), vec![0, 0, 0, 1, 0, 0, 0, id]]);
+    steps.extend([
+        Step::Skip,
+        Step::Pause(Duration::from_millis(100)),
+        Step::Send(join(&[ok(1), row(1), row(2), u32b(OP_FETCH_RESPONSE), u32b(100), u32b(0)])),
+        Step::Expect(join(&[free(1), end(OP_ROLLBACK)])),
+        Step::Send(ok(2)),
+        Step::Expect(free(2)),
+    ]);
+    let server = FakeServer::new(steps);
+    let mut conn = connect(&server);
+    let mut stmt = block_on(conn.prepare(SQL)).unwrap();
+    let mut query = stmt.query(());
+    assert!(poll_once(&mut query).is_pending());
+    thread::sleep(Duration::from_millis(40));
+    drop(query);
+    drop(stmt);
+    drop(conn);
+    server.verify();
+}
+
+/// O snapshot e a transacao do prepare que ninguem recebeu nao ficam abertos.
+#[test]
+fn what_an_abandoned_call_opened_in_the_default_transaction_is_undone() {
+    let snapshot = vec![
+        Step::Skip,
+        Step::Pause(Duration::from_millis(80)),
+        Step::Send(response(TRANS as u32, &[])),
+        Step::Expect(end(OP_ROLLBACK)),
+        Step::Send(ok(1)),
+    ];
+    let server = FakeServer::new(chain(vec![snapshot, next_command()]));
+    let mut conn = connect(&server);
+    let mut holding = conn.hold_snapshot();
+    assert!(poll_once(&mut holding).is_pending());
+    thread::sleep(Duration::from_millis(30));
+    drop(holding);
+    block_on(conn.execute_batch("DROP TABLE T")).unwrap();
+    drop(conn);
+    server.verify();
+
+    let mut steps = prepared(true, ISC_INFO_SQL_STMT_SELECT);
+    steps.insert(3, Step::Pause(Duration::from_millis(80)));
+    steps.extend([Step::Expect(join(&[free(2), end(OP_ROLLBACK)])), Step::Send(ok(2))]);
+    steps.extend(next_command());
+    let server = FakeServer::new(steps);
+    let mut conn = connect(&server);
+    let mut prepare = conn.prepare_no_autocommit(SQL);
+    assert!(poll_once(&mut prepare).is_pending());
+    thread::sleep(Duration::from_millis(30));
+    drop(prepare);
+    block_on(conn.execute_batch("DROP TABLE T")).unwrap();
+    drop(conn);
+    server.verify();
+}
+
+/// `panic` na funcao de `query_each`: como na sincrona, chega a quem chamou, a transacao e desfeita
+/// e a conexao segue boa.
+#[test]
+fn a_panic_in_the_function_reaches_the_caller_and_undoes_the_transaction() {
     let steps = chain(vec![
         prepared(true, ISC_INFO_SQL_STMT_SELECT),
         vec![
@@ -417,15 +539,32 @@ fn a_panic_on_the_connection_thread_reaches_the_caller_as_an_error() {
             Step::Send(join(&[ok(1), rows(0..2, false)])),
             Step::Expect(join(&[free(1), end(OP_ROLLBACK)])),
             Step::Send(ok(2)),
-            Step::Closed,
+            Step::Expect(join(&[free(2), begin()])),
+            Step::Send(join(&[ok(1), response(TRANS as u32, &[])])),
         ],
+        next_command().split_off(2),
     ]);
     let server = FakeServer::new(steps);
     let mut conn = connect(&server);
     let mut stmt = block_on(conn.prepare(SQL)).unwrap();
-    let e = block_on(stmt.query_each((), |_| panic!("de proposito (teste)"))).unwrap_err();
-    assert!(matches!(e, Error::IoError(_)), "{e:?}");
+    let mut reading = stmt.query_each((), |_| panic!("de proposito (teste)"));
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(&mut reading))).unwrap_err();
+    assert_eq!(panic.downcast_ref(), Some(&"de proposito (teste)"));
+    drop(reading);
     drop(stmt);
+    block_on(conn.execute_batch("DROP TABLE T")).unwrap();
+    drop(conn);
+    server.verify();
+}
+
+/// `panic` na propria thread: quem espera recebe erro, a conexao fica inutilizada (o socket fecha
+/// sem mais nada) e nada trava.
+#[test]
+fn a_panic_on_the_connection_thread_reaches_the_caller_as_an_error() {
+    let server = FakeServer::new(vec![Step::Closed]);
+    let mut conn = connect(&server);
+    let e = block_on(conn.handle.call(|_| panic!("de proposito (teste)"))).map(|()| ()).unwrap_err();
+    assert!(matches!(e, Error::IoError(_)), "{e:?}");
     assert!(conn.is_broken());
     assert!(block_on(conn.execute_batch("DROP TABLE T")).is_err());
     drop(conn);
@@ -451,6 +590,57 @@ fn an_abandoned_operation_on_a_mute_server_is_cut_in_the_deadline() {
     assert!(waited >= LIMIT - Duration::from_millis(30) && waited < LIMIT * 2, "{waited:?}");
     assert!(matches!(e, Error::IoError(_)), "{e:?}");
     assert!(conn.is_broken());
+}
+
+/// Prazo tao grande que a conta estoura: vale como nenhum.
+#[test]
+fn the_largest_deadline_does_not_panic() {
+    let steps = vec![
+        Step::Skip,
+        Step::Pause(Duration::from_millis(60)),
+        Step::Send(response(TRANS as u32, &[])),
+        Step::Expect(end(OP_ROLLBACK)),
+        Step::Send(ok(1)),
+    ];
+    let server = FakeServer::new(steps);
+    let mut conn = ConnectionAsync::for_test(server.connection(), Duration::from_secs(u64::MAX));
+    let mut trans = conn.transaction();
+    assert!(poll_once(&mut trans).is_pending());
+    thread::sleep(Duration::from_millis(30));
+    drop(trans);
+    drop(conn);
+    server.verify();
+}
+
+/// O prazo venceu com a operacao no fim, sem ela notar: o socket ja foi derrubado, e a conexao nao
+/// pode passar por boa.
+#[test]
+fn a_connection_that_was_cut_never_looks_healthy_again() {
+    let pool = pool_of(1, |_| Vec::new());
+    let guard = block_on(pool.get()).unwrap();
+    let mut working = guard.handle.call(|_| thread::sleep(LIMIT * 2));
+    assert!(poll_once(&mut working).is_pending());
+    thread::sleep(Duration::from_millis(30));
+    drop(working);
+    drop(guard);
+    returned(&pool);
+    assert_eq!(pool.available_count(), 0);
+}
+
+/// A limpeza tambem tem prazo, mesmo com o servidor dando sinal de vida sem responder.
+#[test]
+fn cleanup_has_a_deadline_of_its_own() {
+    let mut steps = vec![Step::Skip, Step::Send(response(TRANS as u32, &[])), Step::Expect(end(OP_ROLLBACK))];
+    for _ in 0..40 {
+        steps.extend([Step::Pause(Duration::from_millis(50)), Step::Send(u32b(OP_DUMMY))]);
+    }
+    let server = FakeServer::new(steps);
+    let mut conn = connect(&server);
+    let trans = block_on(conn.transaction()).unwrap();
+    let started = Instant::now();
+    drop(trans);
+    wait_for("corte da limpeza", || conn.is_broken());
+    assert!(started.elapsed() < LIMIT * 2, "{:?}", started.elapsed());
 }
 
 /// Quem ainda espera nao e interrompido pelo prazo de abandono.
@@ -594,12 +784,13 @@ fn every_future_can_move_between_threads() {
 fn pool_with(options: PoolOptions, delay: Duration, answers: impl Fn(usize) -> Vec<u8> + Send + Sync + 'static) -> (Arc<ConnectionPoolAsync>, Arc<AtomicUsize>) {
     let opened = Arc::new(AtomicUsize::new(0));
     let counter = opened.clone();
-    let connector: Connector = Arc::new(move |_| {
+    let connector: Connector = Arc::new(move |_, seat| {
         let bytes = answers(counter.fetch_add(1, Ordering::SeqCst));
-        ConnectionAsync::start_for_test(LIMIT, move || {
+        let open = move || {
             thread::sleep(delay);
             Ok(crate::connection::tests_tx::connection(bytes))
-        })
+        };
+        ConnectionAsync::start_for_test(LIMIT, open, seat)
     });
     let pool = block_on(ConnectionPoolAsync::with_connector("firebird://u:p@h/db", options, connector)).unwrap();
     (pool, opened)
@@ -609,6 +800,20 @@ fn pool_of(max: usize, answers: impl Fn(usize) -> Vec<u8> + Send + Sync + 'stati
 }
 fn returned(pool: &ConnectionPoolAsync) {
     wait_for("devolucao ao pool", || pool.in_use_count() == 0);
+}
+
+/// As conexoes iniciais ficam todas paradas, prontas para uso.
+#[test]
+fn the_pool_starts_with_the_minimum_ready() {
+    for (min, max, ready) in [(3, 5, 3), (4, 2, 2)] {
+        let options = PoolOptions::new().min_size(min).max_size(max);
+        let (pool, opened) = pool_with(options, Duration::ZERO, |_| Vec::new());
+        assert_eq!((pool.available_count(), pool.in_use_count()), (ready, 0), "min {min}, max {max}");
+        let guards: Vec<_> = (0..ready).map(|_| block_on(pool.get()).unwrap()).collect();
+        assert_eq!(opened.load(Ordering::SeqCst), ready, "abriu outra tendo parada");
+        drop(guards);
+        returned(&pool);
+    }
 }
 
 #[test]
@@ -651,8 +856,12 @@ fn waiting_is_fair_and_ends_in_the_deadline() {
     let guard = block_on(first).unwrap();
     assert!(poll_once(&mut second).is_pending());
     drop(guard);
+    // atendido a tempo e retirado depois do prazo: vale o atendimento
+    wait_for("vaga entregue", || pool.test_waiting() == 0);
+    thread::sleep(Duration::from_millis(1100));
     drop(block_on(second).unwrap());
     returned(&pool);
+    assert_eq!(pool.available_count(), 1);
 }
 
 /// `get` largado na fila, ja atendido, na abertura e na validacao: a vaga sempre volta.
@@ -667,19 +876,29 @@ fn an_abandoned_get_gives_its_slot_back() {
     }
     drop(queued);
     drop(guard);
-    wait_for("vaga entregue", || pool.available_count() == 1);
+    wait_for("vaga entregue", || pool.test_waiting() == 1);
     drop(granted);
     drop(block_on(last).unwrap());
     returned(&pool);
 
-    // na abertura
+    // na abertura: a conexao termina de abrir na vaga dela e fica para o proximo
     let (pool, opened) = pool_with(PoolOptions::new().max_size(1), Duration::from_millis(80), |_| Vec::new());
     let mut opening = pool.get();
     assert!(poll_once(&mut opening).is_pending());
+    thread::sleep(Duration::from_millis(30));
     drop(opening);
-    assert_eq!(pool.in_use_count(), 0);
+    assert_eq!(pool.in_use_count(), 1, "abriria mais conexoes que o maximo");
     drop(block_on(pool.get()).unwrap());
-    assert_eq!(opened.load(Ordering::SeqCst), 2);
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    returned(&pool);
+    // o mesmo com a abertura pronta e nunca retirada
+    let (pool, opened) = pool_with(PoolOptions::new().max_size(1), Duration::ZERO, |_| Vec::new());
+    let mut opening = pool.get();
+    assert!(poll_once(&mut opening).is_pending());
+    thread::sleep(Duration::from_millis(60));
+    drop(opening);
+    drop(block_on(pool.get()).unwrap());
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
     returned(&pool);
 
     // na validacao, com o servidor mudo: solta no prazo
@@ -758,6 +977,84 @@ fn broken_invalidated_and_expired_connections_are_not_reused() {
     drop(taken);
 }
 
+/// Quem pediu e desistiu por prazo sai da fila.
+#[test]
+fn an_expired_wait_leaves_the_queue() {
+    let (pool, _) = pool_with(PoolOptions::new().max_size(1).acquire_timeout(0), Duration::ZERO, |_| Vec::new());
+    let _guard = block_on(pool.get()).unwrap();
+    for _ in 0..3 {
+        assert!(matches!(block_on(pool.get()), Err(Error::PoolTimeout)));
+    }
+    assert_eq!(pool.test_waiting(), 0);
+}
+
+/// Sem a thread de tempo o prazo nunca venceria: o pedido falha na hora, sem ficar na fila.
+#[test]
+fn without_a_clock_waiting_fails_at_once() {
+    let pool = pool_of(1, |_| Vec::new());
+    let guard = block_on(pool.get()).unwrap();
+    crate::timer::tests::NO_THREAD.set(true);
+    assert!(matches!(poll_once(&mut pool.get()), Poll::Ready(Err(Error::IoError(_)))));
+    assert_eq!(pool.test_waiting(), 0);
+    crate::timer::tests::NO_THREAD.set(false);
+    drop(guard);
+    drop(block_on(pool.get()).unwrap());
+    returned(&pool);
+}
+
+/// O aviso roda codigo do runtime, que pode usar o pool na hora: nada fica travado enquanto isso.
+#[test]
+fn wakers_run_without_any_lock_held() {
+    without_blocking("aviso que usa o pool", || {
+        let pool = pool_of(1, |_| Vec::new());
+        let guard = block_on(pool.get()).unwrap();
+        let mut waiting = pool.get();
+        let (looked, look) = (Arc::new(AtomicBool::new(false)), pool.clone());
+        let seen = looked.clone();
+        let waker = meddler(move || seen.store(look.total_count() == 1, Ordering::SeqCst), || ());
+        assert!(Pin::new(&mut waiting).poll(&mut Context::from_waker(&waker)).is_pending());
+        drop(guard);
+        wait_for("aviso", || looked.load(Ordering::SeqCst));
+    });
+    without_blocking("aviso antigo que fecha o pool ao ser solto", || {
+        let pool = pool_of(1, |_| Vec::new());
+        let _guard = block_on(pool.get()).unwrap();
+        let mut waiting = pool.get();
+        let close = pool.clone();
+        let waker = meddler(|| (), move || close.close());
+        assert!(Pin::new(&mut waiting).poll(&mut Context::from_waker(&waker)).is_pending());
+        drop(waker);
+        let _ = poll_once(&mut waiting);
+        assert!(matches!(block_on(waiting), Err(Error::PoolError(_))));
+    });
+}
+
+/// Pool fechado durante a abertura: quem esperava recebe erro, nao uma conexao.
+#[test]
+fn closing_the_pool_reaches_who_is_opening_a_connection() {
+    let (pool, _) = pool_with(PoolOptions::new().max_size(1), Duration::from_millis(80), |_| Vec::new());
+    let mut opening = pool.get();
+    assert!(poll_once(&mut opening).is_pending());
+    thread::sleep(Duration::from_millis(20));
+    pool.close();
+    assert!(matches!(block_on(opening), Err(Error::PoolError(_))));
+    returned(&pool);
+    assert_eq!(pool.available_count(), 0);
+}
+
+/// Uma conexao so nunca conta por duas, nem mudando de maos.
+#[test]
+fn the_total_is_exact_while_a_connection_changes_hands() {
+    let (pool, opened) = pool_with(PoolOptions::new().max_size(10), Duration::ZERO, |_| Vec::new());
+    for _ in 0..300 {
+        drop(block_on(pool.get()).unwrap());
+        while pool.in_use_count() > 0 {
+            assert_eq!(pool.total_count(), 1);
+        }
+    }
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn a_closed_pool_answers_everyone() {
     let pool = pool_of(1, |_| Vec::new());
@@ -775,7 +1072,7 @@ fn a_closed_pool_answers_everyone() {
 #[test]
 fn a_failed_open_reports_the_error_and_frees_the_slot() {
     let connector: Connector =
-        Arc::new(|_| ConnectionAsync::start_for_test(LIMIT, || Err(Error::PoolError("sem servidor".into()))));
+        Arc::new(|_, seat| ConnectionAsync::start_for_test(LIMIT, || Err(Error::PoolError("sem servidor".into())), seat));
     let with_minimum = PoolOptions::new().min_size(1);
     assert!(block_on(ConnectionPoolAsync::with_connector("x", with_minimum, connector.clone())).is_err());
     let pool = block_on(ConnectionPoolAsync::with_connector("x", PoolOptions::new().max_size(1), connector)).unwrap();

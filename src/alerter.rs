@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn test_register_too_many_events() {
         let mut alerter = EventAlerter::new("firebird://test");
-        let events: Vec<&str> = (0..20).map(|i| "event").collect();
+        let events: Vec<&str> = (0..20).map(|_| "event").collect();
 
         let result = alerter.register(&events);
         assert!(result.is_err());
