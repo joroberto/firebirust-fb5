@@ -50,13 +50,13 @@ exactly the same data.
 | Write 10 BLOBs of 1 MB and read them back | 8465 | **1537** |
 | Write 10 BLOBs of 1 MB | 2237 | **718** |
 | Insert 20,000 rows (0.6.0: `EXECUTE BLOCK` by hand; now: `execute_many`) | 1434 | **559** |
-| 5 joins, 72,132 rows | 1453 | **1188** |
-| 2 joins, 60,778 rows | 1200 | **1027** |
+| 5 joins, 72,132 rows | 1443 | **582** |
+| 2 joins, 60,778 rows | 1193 | **492** |
 | Open 10 connections | 376 | **333** |
 | 300 short queries with 5 joins, reusing the statement | 1161 | 1157 |
-| 8 connections, 529,046 rows | 2412 | 2364 |
-| The same: processor time | 3922 | **688** |
-| Peak memory of the whole run (now with `query_each`) | 357 MB | **21 MB** |
+| 8 connections, 529,046 rows | 2597 | **2311** |
+| The same: processor time | 3969 | **727** |
+| Peak memory of the whole run (now with `query_each`) | 348 MB | **22 MB** |
 | 100 BLOBs of 40 KB, each one with its own commit | **2285** | 2448 |
 | 100 queries outside a transaction, preparing each one | **783** | 1501 |
 
@@ -65,7 +65,8 @@ others commit and prevents the server from cleaning old record versions. Now eac
 ends its own. For a series of small queries, use `conn.transaction()`: inside it the time is the same as before (775 against
 777 ms in the last test).
 
-Large results take about half of this with `fetch_size=1000` (see [URL Parameters](#url-parameters)).
+Large results are faster mainly because the driver now asks for 1000 rows at a time instead of 400 (`fetch_size`, see
+[URL Parameters](#url-parameters)).
 
 ### Fixes
 
@@ -145,14 +146,15 @@ The format is `firebird://user:password@host:port/database?option=value&option=v
 | `compress` | `false` | Compress the connection (zlib) |
 | `connect_timeout` | none | Seconds to open the TCP connection, for each address of the host |
 | `socket_timeout` | none | Seconds without any data before the connection is given up and becomes `is_broken()` |
-| `fetch_size` | `400` | Rows requested in each round trip, 1 to 1000 |
+| `fetch_size` | `1000` | Rows requested in each round trip, 1 to 1000 |
 | `max_protocol` | `19` | Newest protocol to offer, 13 to 19 |
 | `page_size` | `4096` | Page size, only for `create_database` |
 
-- `fetch_size=1000` roughly halves the time of large queries over a network; small queries do not change. After answering,
-  the server reads one more batch of the same size on its own. So a larger value makes `GEN_ID` in a SELECT list, selectable
-  procedures and the like run further ahead of the rows you have received. If the SQL contains the word `LOCK` the driver
-  never asks for more than 400.
+- After answering, the server reads one more batch of `fetch_size` rows on its own. A smaller value helps when you read only
+  the first rows of a query that is slow for each row. SQL that locks rows (`WITH LOCK`) or advances a sequence (`GEN_ID`,
+  `NEXT VALUE FOR`) never asks for more than 400 rows, so that it does not run too far ahead of the rows you have received.
+  The driver only sees the text of the query: for a view, a function or a selectable procedure with such an effect, choose a
+  smaller `fetch_size` if you stop reading halfway.
 - `socket_timeout` also counts while the server works on a query that has not returned anything yet: choose a value above
   your slowest one.
 - `compress=true` helps with large results and BLOBs over slow connections.

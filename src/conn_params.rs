@@ -181,7 +181,7 @@ fn max_protocol_goes_from_13_to_19() {
 }
 
 #[test]
-fn fetch_size_goes_from_1_to_1000_and_defaults_to_400() {
+fn fetch_size_goes_from_1_to_1000_and_defaults_to_1000() {
     let fetch_size = |value: &str| {
         ConnParams::from_url(&format!("firebird://u:p@localhost/db?fetch_size={value}")).map(|(_, o)| o["fetch_size"].clone())
     };
@@ -192,5 +192,5 @@ fn fetch_size_goes_from_1_to_1000_and_defaults_to_400() {
         assert!(matches!(fetch_size(bad), Err(UrlError::InvalidValue(name, _)) if name == "fetch_size"), "{bad}");
     }
     let (_, options) = ConnParams::from_url("firebird://u:p@localhost/db").unwrap();
-    assert_eq!(options["fetch_size"], "400");
+    assert_eq!(options["fetch_size"], "1000");
 }

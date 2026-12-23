@@ -63,7 +63,7 @@ async fn everyday_use(url: String, table: &str) {
     let sql = format!("SELECT ID, V FROM {table} WHERE ID <= CAST(? AS INTEGER) ORDER BY ID");
     let mut stmt = conn.prepare(&sql).await.unwrap();
     assert_eq!(stmt.column_names(), ["ID", "V"]);
-    for limit in [0, 1, 400, 401, 2000] {
+    for limit in [0, 1, 1000, 1001, 2000] {
         let expected: Vec<(i32, String)> =
             (1..=limit).map(|i| (i, if i == 1 { text.to_owned() } else { "lote".to_owned() })).collect();
         let rows = stmt.query((limit,)).await.unwrap();

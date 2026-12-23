@@ -403,10 +403,13 @@ impl StatementState {
                     break;
                 }
             }
+            if !end.finished && !conn.is_broken() {
+                break; // parou antes da linha com erro: o erro do resto do lote nao e dele
+            }
             if let Some(e) = batch.error {
                 return Err(e);
             }
-            if !end.finished || !batch.more {
+            if !batch.more {
                 break;
             }
             conn.check_interrupt()?;

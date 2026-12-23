@@ -195,8 +195,8 @@ fn vivo_query_each_matches_query_and_leaves_nothing_open() {
         }
         drop(stmt);
 
-        // Divisao por zero na linha 700: com lote de 400 cai no 2o; as linhas anteriores chegam.
-        if size == 400 {
+        // Divisao por zero na linha 700: no 2o lote de 400 ou no 1o de 1000, as linhas anteriores chegam antes do erro.
+        if size > 1 {
             let mut stmt = conn.prepare("SELECT N, 1 / (700 - N) FROM NUMEROS").unwrap();
             for _ in 0..2 {
                 let mut seen = 0;
@@ -206,6 +206,13 @@ fn vivo_query_each_matches_query_and_leaves_nothing_open() {
                 });
                 assert!(matches!(result, Err(Error::FirebirdError(_))), "{result:?}");
                 assert_eq!(seen, 699);
+                for stop_at in [1, 699] {
+                    let result = stmt.query_each((), |r| {
+                        Ok(if r.get::<i32>(0)? == stop_at { Break(()) } else { Continue(()) })
+                    });
+                    let end = result.unwrap();
+                    assert_eq!((end.rows, end.finished), (stop_at as usize, false), "lote {size}");
+                }
             }
         }
         assert_eq!(open_transactions(&mut conn), 0, "lote {size}");
@@ -571,6 +578,42 @@ fn vivo_locks_and_errors_inside_a_transaction() {
     }
     let left: i64 = conn.prepare("SELECT COUNT(*) FROM T").unwrap().query(()).unwrap().next().unwrap().get(0).unwrap();
     assert_eq!(left, 2500);
+}
+
+/// O servidor avalia o lote pedido e mais um. Quem trava registro ou avanca sequencia ao ler pede no
+/// maximo 400, com qualquer `fetch_size`: lida 1 linha de 1.500, 800 travadas e a sequencia em 800.
+#[test]
+fn vivo_a_partly_read_result_locks_and_counts_at_most_800() {
+    let Some(db) = TestDb::new("adiante") else { return };
+    let mut conn = db.connect("");
+    conn.execute_batch("CREATE TABLE T (N INTEGER NOT NULL PRIMARY KEY)").unwrap();
+    conn.execute_batch("CREATE SEQUENCE S").unwrap();
+    conn.prepare("INSERT INTO T VALUES (?)").unwrap().execute_many((1..=1500).map(|n| (n,))).unwrap();
+    for options in ["", "fetch_size=1000"] {
+        let mut reader = db.connect(options);
+        let mut trans = reader.transaction().unwrap();
+        let sequence = "SELECT GEN_ID(S, 0) FROM RDB$DATABASE";
+        let free = "SELECT N FROM T WITH LOCK SKIP LOCKED";
+        for (sql, expected) in [("SELECT N FROM T WITH LOCK", (800, 0)), ("SELECT GEN_ID(S, 1) FROM T", (0, 800))] {
+            let before: i64 = conn.prepare(sequence).unwrap().query(()).unwrap().next().unwrap().get(0).unwrap();
+            let mut seen = (0, 0);
+            let end = trans.prepare(sql).unwrap().query_each((), |_| {
+                thread::sleep(Duration::from_millis(200)); // o servidor adianta o lote seguinte
+                let mut look = conn.transaction().unwrap();
+                let unlocked = look.prepare(free).unwrap().query(()).unwrap().count();
+                look.rollback().unwrap();
+                drop(look);
+                let now: i64 = conn.prepare(sequence).unwrap().query(()).unwrap().next().unwrap().get(0).unwrap();
+                seen = (1500 - unlocked, now - before);
+                Ok(Break(()))
+            });
+            assert_eq!(end.unwrap().rows, 1);
+            assert_eq!(seen, expected, "{sql} com {options:?}");
+            trans.rollback().unwrap();
+            drop(trans);
+            trans = reader.transaction().unwrap();
+        }
+    }
 }
 
 /// Linha com `delay` em cada sentido. No servidor da propria maquina as operacoes terminam antes de

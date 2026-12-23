@@ -81,7 +81,8 @@ runtime, and the `async-std` dependency is gone. Existing code compiles unchange
 - Values are decoded straight from the receive buffer: a 72,000-row query went from 906 to 125 ms of CPU.
 - allocate + prepare, execute + row count and close cursor + commit each travel in one packet.
 - The column descriptor is sent only with the first request of each execution.
-- New option `fetch_size` (1 to 1000, default 400).
+- New option `fetch_size` (1 to 1000, default 1000; it was always 400). SQL that locks rows or advances a sequence as it is
+  read never asks for more than 400.
 - `execute_many` sends 128 KB per execution, or 2,000 rows if that is more (it was 12 MB). Beyond 128 KB the server moves
   the batch to its temporary space: 20,000 rows on the same machine went from 574 to 414 ms, over the network from 552 to 508.
 

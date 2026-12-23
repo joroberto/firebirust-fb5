@@ -55,7 +55,10 @@ pub(crate) const NEWEST_PROTOCOL: u32 = 19;
 const WRITE_BUFFER_KEEP: usize = 256 * 1024;
 
 /// Linhas por pedido quando a URL nao diz outra coisa.
-pub(crate) const DEFAULT_FETCH_SIZE: u32 = 400;
+pub(crate) const DEFAULT_FETCH_SIZE: u32 = 1000;
+
+/// Teto de linhas por pedido do SQL que muda alguma coisa ao ser lido (`has_effect_when_read`).
+pub(crate) const MAX_ROWS_WITH_EFFECT: u32 = 400;
 
 macro_rules! debug_print {
     //    ($( $args:expr ),*) => { println!( $( $args ),* ); }

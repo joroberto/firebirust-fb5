@@ -375,15 +375,10 @@ impl Connection {
     }
 
     /// Linhas por pedido. O servidor le por conta propria mais um lote do mesmo tamanho depois de
-    /// responder; com trava no SQL (`WITH LOCK`) um pedido maior travaria mais registros adiante,
-    /// entao nesse caso nunca passa do padrao.
+    /// responder: um pedido maior travaria mais registros adiante, ou pularia mais numeros da sequencia.
     fn rows_per_fetch(&self, query: &str) -> u32 {
         let size = self.wp.borrow().fetch_size;
-        if size > DEFAULT_FETCH_SIZE && query.to_ascii_uppercase().contains("LOCK") {
-            DEFAULT_FETCH_SIZE
-        } else {
-            size
-        }
+        if size > MAX_ROWS_WITH_EFFECT && has_effect_when_read(query) { MAX_ROWS_WITH_EFFECT } else { size }
     }
 
     /// Aloca e prepara o statement e le o describe (3o item da resposta; o 2o e o oid).
@@ -793,6 +788,17 @@ impl Connection {
     }
 }
 
+/// Avaliar as linhas deste SQL muda alguma coisa no banco ou na sessao: trava registro, avanca sequencia...
+/// Olha palavra por palavra, tambem em comentario e texto: na duvida, so pede menos linhas por vez.
+fn has_effect_when_read(query: &str) -> bool {
+    const WORDS: [&str; 9] = [
+        "LOCK", "UPDATE", "NEXT", "GEN_ID", "EXECUTE", "RDB$SET_CONTEXT", "RDB$PROFILER", "RDB$BLOB_UTIL", "BLOB_APPEND",
+    ];
+    query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .any(|word| WORDS.iter().any(|w| word.eq_ignore_ascii_case(w)))
+}
+
 #[cfg(test)]
 pub(crate) mod tests_tx {
     use super::*;
@@ -944,7 +950,7 @@ pub(crate) mod tests_tx {
         [OP_EXECUTE, STMT, trans as u32, 0, 0, 0, 0].iter().flat_map(|n| u32b(*n)).collect()
     }
     fn fetch_request(blr: &[u8]) -> Vec<u8> {
-        fetch_rows_request(blr, 400)
+        fetch_rows_request(blr, DEFAULT_FETCH_SIZE)
     }
     fn fetch_rows_request(blr: &[u8], rows: u32) -> Vec<u8> {
         join(&[u32b(OP_FETCH), u32b(STMT), xdr(blr), u32b(0), u32b(rows)])
@@ -1064,11 +1070,18 @@ pub(crate) mod tests_tx {
     }
 
     /// Tamanho do pedido de linhas pela URL; o descritor das colunas so vai no 1o pedido de cada
-    /// execucao; SQL com trava nunca passa de 400.
+    /// execucao; SQL que trava registro ou avanca sequencia ao ser lido nunca passa de 400.
     #[test]
     fn the_fetch_size_option_and_the_descriptor_only_on_the_first_request() {
         let blr = one_column_blr(SQL_TYPE_LONG, 4);
-        for (sql, rows) in [(SELECT, 1000), ("SELECT C FROM T WITH lock", 400)] {
+        for (sql, rows) in [
+            (SELECT, 1000),
+            ("SELECT BLOCK, DATA_UPDATE, NEXT_ID FROM T", 1000),
+            ("SELECT C FROM T WITH lock", 400),
+            ("SELECT C FROM T FOR UPDATE", 400),
+            ("SELECT gen_id(S, 1) FROM T", 400),
+            ("SELECT NEXT /* x */ VALUE FOR S FROM T", 400),
+        ] {
             let mut steps = autocommit_select_steps(sql);
             for _ in 0..2 {
                 steps.extend([
@@ -1193,17 +1206,36 @@ pub(crate) mod tests_tx {
         server.verify();
     }
 
-    /// As linhas que chegaram antes do erro sao entregues; o erro, ja recebido, vale mais que o
-    /// pedido de parar.
+    /// As linhas que chegaram antes do erro sao entregues. Quem para antes da linha com erro nao o ve, seja qual
+    /// for o tamanho do lote em que ele veio.
     #[test]
     fn rows_received_before_a_fetch_error_are_delivered_and_then_the_error_is_returned() {
-        for stop_at in [99, 1] {
+        for stop_at in [99, 1, 2] {
+            let stops = stop_at != 99;
             let answer = join(&[rows(&[1, 2]), response(0, &gds_error())]);
-            let steps = each_steps(answer, close_and(OP_ROLLBACK));
+            let steps = each_steps(answer, close_and(if stops { OP_COMMIT } else { OP_ROLLBACK }));
             let (result, seen, _) = run_each(steps, |n| Ok(if n == stop_at { Break(()) } else { Continue(()) }));
-            assert!(matches!(result, Err(Error::FirebirdError(ref e)) if e.message.contains("arithmetic")), "{result:?}");
+            if stops {
+                assert_eq!(result.unwrap(), end(stop_at as usize, false));
+            } else {
+                assert!(matches!(result, Err(Error::FirebirdError(ref e)) if e.message.contains("arithmetic")), "{result:?}");
+            }
             assert_eq!(seen, if stop_at == 1 { vec![1] } else { vec![1, 2] });
         }
+    }
+
+    /// Conexao que cai depois das linhas do lote: parar antes nao esconde a queda, nem numa transacao de quem chamou.
+    #[test]
+    fn a_connection_lost_inside_the_batch_is_reported_even_when_the_function_stops() {
+        let describe = describe_one_column(ISC_INFO_SQL_STMT_SELECT, SQL_TYPE_LONG, 4);
+        let prepared = join(&[response(TRANS as u32, &[]), response(STMT, &[]), response_buf(0, &describe, &[])]);
+        let mut conn = connection(join(&[prepared, response(0, &[]), rows(&[1, 2])]));
+        {
+            let mut trans = conn.transaction().unwrap();
+            let result = trans.prepare(SELECT).unwrap().query_each((), |_| Ok(Break(())));
+            assert!(matches!(result, Err(Error::IoError(_))), "{result:?}");
+        }
+        assert!(conn.is_broken());
     }
 
     #[test]
