@@ -294,13 +294,13 @@ impl StatementState {
         } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
             // EXECUTE PROCEDURE com saida e DML ... RETURNING: uma linha so, por op_execute2.
             self.describe_output()?;
-            let answer = conn._execute_singleton(
+            let answer = conn.executed(conn._execute_singleton(
                 trans,
                 self.stmt_handle,
                 &params,
                 &self.blr,
                 &self.xsqlda,
-            )?;
+            ))?;
             rows.extend(answer.rows);
             self.resolve_blobs(conn, &mut rows, &answer.pending, trans)?;
             self.last_affected = Some(rows.len());
@@ -308,12 +308,12 @@ impl StatementState {
                 conn.finish_autocommit()?;
             }
         } else {
-            self.last_affected = conn._execute_statement(
+            self.last_affected = conn.executed(conn._execute_statement(
                 trans,
                 self.stmt_handle,
                 self.stmt_type,
                 &params,
-            )?;
+            ))?;
             if should_autocommit(self.autocommit, self.explicit_trans) {
                 conn.finish_autocommit()?;
             }

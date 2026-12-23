@@ -107,7 +107,8 @@ println!("{:?}", summary.affected);   // [Some(1), Some(1), Some(1)]
   types), they go one at a time, with the same result.
 - With autocommit it is all or nothing: one commit at the end, or everything rolled back. It is refused when the
   connection has uncommitted work from other statements. In your own transaction, you commit or roll back.
-- It stops at the first refused row. `BatchError` tells the `phase`, the `row`, the counts of the rows before it, which
+- It stops at the first refused row. `BatchError` tells the `phase`, the `row` (`None` when the server does not say it, as
+  for a text that is not a number in a numeric column), the counts of the rows before it, which
   rows may or may not have run (`unknown`) and what happened to the `transaction`: `RolledBack` (safe to repeat),
   `LeftToCaller` or `Unknown` (the connection was lost: check the database before repeating).
 - Rows are tuples of up to 16 values, or `&[Param]` with any number of them. They are all converted in memory before the
@@ -386,7 +387,8 @@ Dropping a future halfway (a `tokio::time::timeout`, a `select!`) is safe:
 - An abandoned autocommit command is rolled back, unless its commit had already been sent: then it may have been
   confirmed. After an abandoned `commit`, check the database.
 - If there was unconfirmed work from `prepare_no_autocommit`, the abandoned command cannot be rolled back alone. Once
-  sent, it finishes and confirms both, as it would without being dropped. (`query_each` never confirms in that case.)
+  sent, it finishes and confirms both, as it would without being dropped. (`query_each` never confirms in that case.) If
+  that commit is refused, nobody saw the error, so the connection becomes `is_broken()` and both are lost.
 - If the server does not answer, the abandoned operation is cut after `socket_timeout` seconds (30 without that option)
   and the connection becomes `is_broken()`. An operation someone is still waiting for is never cut by this.
 - Opening the TCP connection cannot be interrupted, so without `connect_timeout` in the URL it has that same limit per

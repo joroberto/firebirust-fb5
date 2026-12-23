@@ -315,7 +315,7 @@ impl<T: Send + 'static> Drop for Call<T> {
                 // Pronto e nunca retirado: a limpeza entra na fila antes de quem chamou poder pedir
                 // outra coisa a conexao, que esta chamada ainda tem emprestada.
                 if let Some((queue, discard)) = self.discard.take() {
-                    let _ = queue.send(Box::new(move |worker| worker.unattended(|worker| discard(value, worker))));
+                    let _ = queue.send(Box::new(move |worker| worker.undelivered(|worker| discard(value, worker))));
                 }
             }
             Outcome::Lost | Outcome::Gone => {}
@@ -351,15 +351,15 @@ impl Handle {
             let job: Job = Box::new(move |worker| {
                 worker.life.begin(number);
                 let value = (!filler.abandoned()).then(|| {
-                    worker.conn.interrupted.replace(filler.slot.abandoned.clone());
+                    worker.conn.begin_interruptible(filler.slot.abandoned.clone());
                     let value = operation(worker);
-                    worker.conn.interrupted.take();
+                    worker.conn.end_interruptible();
                     value
                 });
                 // Antes do aviso: quem recebe a resposta ja encontra `is_broken` certo.
                 worker.end_call();
                 if let Some(orphan) = value.and_then(|value| filler.fill(value)) {
-                    worker.unattended(|worker| discard(orphan, worker));
+                    worker.undelivered(|worker| discard(orphan, worker));
                 }
             });
             // Thread ja encerrada: o pedido volta e e solto, o que avisa quem espera.
@@ -455,6 +455,14 @@ impl Worker {
         self.life.begin_unattended();
         work(self);
         self.end_call();
+    }
+
+    /// O resultado do ultimo comando nao chegou a quem o pediu.
+    fn undelivered(&mut self, discard: impl FnOnce(&mut Worker)) {
+        self.unattended(|worker| {
+            discard(worker);
+            worker.conn.result_was_lost();
+        });
     }
 
     fn next_id(&mut self) -> u64 {

@@ -10,6 +10,8 @@
 - `execute_batch` with autocommit: when the commit is refused the work is rolled back (it stayed pending and went into the
   commit of the next command).
 - A statement whose SQL is refused is freed in the server; it stayed allocated until the connection ended.
+- `CHARACTER SET OCTETS` columns (`BINARY`, `VARBINARY`, `GEN_UUID()`) come back as bytes, `CellValue::BlobBinary`. They
+  went through text, which merged different values and cut trailing spaces. `get::<Vec<u8>>` now reads them.
 - `affected_rows` after a failed execution is `None` (it kept the count of the previous one).
 - A statement prepared with `prepare_no_autocommit` and dropped without being executed no longer leaves the transaction
   open.

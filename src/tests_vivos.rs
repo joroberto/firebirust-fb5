@@ -4,10 +4,15 @@
 //! servidor (padrao `/tmp`), `ISC_USER` e `ISC_PASSWORD` sao o usuario e a senha.
 
 use crate::wireprotocol::{NEWEST_PROTOCOL, OLDEST_PROTOCOL};
-use crate::{BatchPhase, BatchTransaction, Connection, Error, PFLAG_COMPRESS, Param};
+use crate::{BatchPhase, BatchTransaction, CellValue, Connection, Error, IsolationLevel, PFLAG_COMPRESS, Param, TransactionOptions};
 use std::env;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::ControlFlow::{Break, Continue};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread;
+use std::time::Duration;
 
 pub(crate) struct TestDb {
     url: String,
@@ -398,5 +403,243 @@ fn vivo_odd_blobs_and_refused_requests_leave_the_connection_usable() {
         assert!(matches!(refused, Err(Error::FirebirdError(_))), "{refused:?}");
         assert_eq!(one(&mut conn), 1);
         assert!(!conn.is_broken());
+    }
+}
+
+/// A celula lida e o valor gravado por [`row_of_every_type`]?
+fn is_the_same(column: &str, cell: &CellValue, param: &Param) -> bool {
+    match (cell, param) {
+        (CellValue::Null, Param::Null) => true,
+        (CellValue::Short(a), Param::Short(b)) => a == b,
+        (CellValue::Long(a), Param::Long(b)) => a == b,
+        (CellValue::Int64(a), Param::Long(b)) => *a == i64::from(*b),
+        (CellValue::Int64(a), Param::Int64(b)) => a == b,
+        (CellValue::Int128(a), Param::Int128(b)) => a == b,
+        (CellValue::Float(a), Param::Float(b)) => a == b,
+        (CellValue::Double(a), Param::Double(b)) => a == b,
+        (CellValue::Date(a), Param::Date(b)) => a == b,
+        (CellValue::Time(a), Param::Time(b)) => a == b,
+        (CellValue::TimeStamp(a), Param::TimeStamp(b)) => a == b,
+        (CellValue::TimeStampTz(a), Param::TimeStampTZ(b)) => a == b && a.timezone() == b.timezone(),
+        (CellValue::Boolean(a), Param::Boolean(b)) => a == b,
+        (CellValue::Decimal(a), Param::Decimal(b)) => a == b,
+        // CHAR volta completado com espacos
+        (CellValue::Text(a) | CellValue::Varying(a), Param::Text(b)) if column == "C" => a.trim_end() == b.trim_end(),
+        (CellValue::Text(a) | CellValue::Varying(a), Param::Text(b)) => a == b,
+        (CellValue::BlobText(a) | CellValue::BlobBinary(a), Param::Text(b)) => a == b.as_bytes(),
+        (CellValue::BlobText(a) | CellValue::BlobBinary(a), Param::Blob(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Todo tipo de coluna volta igual ao que foi gravado, em cada protocolo, com e sem compressao e
+/// cifra. O que foi negociado e o que o SERVIDOR diz da conexao, nao o que o driver acha.
+#[test]
+fn vivo_every_type_in_every_protocol_compression_and_cipher() {
+    let Some(db) = TestDb::new("tipos") else { return };
+    let mut conn = db.connect("");
+    let columns: Vec<&str> = EVERY_TYPE.split(", ").filter_map(|c| c.trim_start().split(' ').next()).filter(|c| *c != "4)").collect();
+    let rows: Vec<Vec<Param>> = (0..120).map(row_of_every_type).collect();
+    conn.execute_batch(&format!("CREATE TABLE T ({EVERY_TYPE})")).unwrap();
+    let insert = format!("INSERT INTO T ({}) VALUES ({})", columns.join(", "), vec!["?"; columns.len()].join(", "));
+    conn.prepare(&insert).unwrap().execute_many(rows.iter().map(|r| &r[..])).unwrap();
+    let config = "SELECT RDB$CONFIG_VALUE FROM RDB$CONFIG WHERE RDB$CONFIG_NAME = 'WireCrypt'";
+    let wire_crypt: Option<String> = conn.prepare(config).unwrap().query(()).unwrap().next().unwrap().get(0).unwrap();
+    let wire_crypt = wire_crypt.unwrap_or_else(|| "Required".into()); // NULL: o padrao de um servidor
+    drop(conn);
+
+    let sql = format!("SELECT {} FROM T ORDER BY ID", columns.join(", "));
+    thread::scope(|scope| {
+        for protocol in OLDEST_PROTOCOL..=NEWEST_PROTOCOL {
+            for (compress, encrypt) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (db, rows, columns, sql, wire_crypt) = (&db, &rows, &columns, &sql, &wire_crypt);
+                scope.spawn(move || {
+                    let case = format!("max_protocol={protocol}&compress={compress}&wire_crypt={encrypt}");
+                    let mut conn = match Connection::connect(&db.url(&case)) {
+                        // Servidor que exige cifra e driver que nao a quer: recusado, nunca em claro.
+                        Err(e) => return assert!(!encrypt && wire_crypt == "Required", "{case}, servidor {wire_crypt}: {e:?}"),
+                        Ok(conn) => conn,
+                    };
+                    let negotiated = "SELECT MON$REMOTE_VERSION, MON$WIRE_COMPRESSED, MON$WIRE_ENCRYPTED, MON$WIRE_CRYPT_PLUGIN \
+                                      FROM MON$ATTACHMENTS WHERE MON$ATTACHMENT_ID = CURRENT_CONNECTION";
+                    let (version, compressed, encrypted, cipher): (String, bool, bool, Option<String>) = conn
+                        .prepare(negotiated)
+                        .unwrap()
+                        .query_map((), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(version.trim_end(), format!("P{protocol}"), "{case}");
+                    assert_eq!((compressed, encrypted), (compress, encrypt), "{case}");
+                    // A semente das cifras ChaCha so vem do protocolo 16 em diante.
+                    let expected = encrypt.then_some(if protocol >= 16 { "ChaCha64" } else { "Arc4" });
+                    assert_eq!(cipher.as_deref().map(str::trim_end), expected, "{case}");
+
+                    let mut stmt = conn.prepare(sql).unwrap();
+                    let mut check = |id: usize, cells: &[CellValue]| {
+                        for ((column, cell), param) in columns.iter().zip(cells).zip(&rows[id]) {
+                            assert!(is_the_same(column, cell, param), "{case}, linha {id}, {column}: {cell:?} em vez de {param:?}");
+                        }
+                    };
+                    let whole = stmt.query(()).unwrap();
+                    assert_eq!(whole.enumerate().map(|(id, row)| check(id, row.cells())).count(), rows.len(), "{case}");
+                    let mut id = 0;
+                    let end = stmt.query_each((), |row| {
+                        check(id, row.cells());
+                        id += 1;
+                        Ok(Continue(()))
+                    });
+                    assert_eq!(end.unwrap().rows, rows.len(), "{case}");
+                });
+            }
+        }
+    });
+}
+
+/// Linhas travadas por outra conexao sao puladas, uma so vez cada; e erro no 2o lote seguido de nova
+/// execucao do mesmo statement, dentro da transacao de quem chamou.
+#[test]
+fn vivo_locks_and_errors_inside_a_transaction() {
+    let Some(db) = TestDb::new("travas") else { return };
+    let mut conn = db.connect("");
+    conn.execute_batch("CREATE TABLE T (N INTEGER NOT NULL PRIMARY KEY)").unwrap();
+    conn.prepare("INSERT INTO T VALUES (?)").unwrap().execute_many((1..=2500).map(|n| (n,))).unwrap();
+
+    let mut trans = conn.transaction().unwrap();
+    let locked = trans.prepare("SELECT N FROM T WHERE N <= 1205 AND N > 1195 WITH LOCK").unwrap().query(()).unwrap().count();
+    assert_eq!(locked, 10);
+    let expected: Vec<i32> = (1..=2500).filter(|n| !(1196..=1205).contains(n)).collect();
+    for size in [400, 1000] {
+        let mut other = db.connect(&format!("fetch_size={size}"));
+        let mut other = other.transaction().unwrap();
+        let mut stmt = other.prepare("SELECT N FROM T ORDER BY N WITH LOCK SKIP LOCKED").unwrap();
+        let whole: Vec<i32> = stmt.query_map((), |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert!(whole == expected, "lote {size}: {} linhas", whole.len());
+        let mut each = Vec::new();
+        stmt.query_each((), |r| {
+            each.push(r.get::<i32>(0)?);
+            Ok(Continue(()))
+        })
+        .unwrap();
+        assert!(each == expected, "lote {size}, uma a uma: {} linhas", each.len());
+        drop(stmt);
+        other.rollback().unwrap();
+    }
+    trans.rollback().unwrap();
+    drop(trans);
+
+    for isolation_level in [IsolationLevel::ReadCommitted, IsolationLevel::ReadConsistency, IsolationLevel::Snapshot] {
+        let options = TransactionOptions { isolation_level, ..Default::default() };
+        let mut trans = conn.transaction_with_options(options).unwrap();
+        let mut stmt = trans.prepare("SELECT N, 1 / (CAST(? AS INTEGER) - N) FROM T").unwrap();
+        for _ in 0..2 {
+            assert!(matches!(stmt.query((700,)), Err(Error::FirebirdError(_))));
+            assert_eq!(stmt.query((5000,)).unwrap().count(), 2500);
+        }
+        drop(stmt);
+        trans.commit().unwrap();
+    }
+
+    // Linha recusada no meio do lote: nada fica. Na conversao o servidor recusa o lote inteiro, sem
+    // dizer a linha (`DsqlBatch::execute`, `mapInOut` fora do `try`).
+    for (rows, refused) in [(["9001", "1", "9003"], Some(1)), (["9001", "x", "9003"], None)] {
+        let e = conn.prepare("INSERT INTO T VALUES (?)").unwrap().execute_many(rows.map(|n| (n,))).unwrap_err();
+        assert_eq!((e.row, e.transaction), (refused, BatchTransaction::RolledBack), "{e:?}");
+        assert!(!conn.is_broken());
+    }
+    let left: i64 = conn.prepare("SELECT COUNT(*) FROM T").unwrap().query(()).unwrap().next().unwrap().get(0).unwrap();
+    assert_eq!(left, 2500);
+}
+
+/// Intermediario que derruba a conexao num pedido escolhido.
+struct Cutter {
+    address: String,
+    /// Pedidos que ainda passam.
+    allowed: Arc<AtomicI64>,
+}
+
+impl Cutter {
+    /// `deliver`: o ultimo pedido permitido chega ao servidor e so a resposta se perde.
+    fn new(deliver: bool) -> Cutter {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let allowed = Arc::new(AtomicI64::new(i64::MAX));
+        let left = allowed.clone();
+        thread::spawn(move || {
+            let (client, _) = listener.accept().unwrap();
+            let server = TcpStream::connect(env::var("FIREBIRD_TEST_HOST").unwrap()).unwrap();
+            let _ = (client.set_nodelay(true), server.set_nodelay(true));
+            let (mut answers, mut back) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+            let muted = left.clone();
+            thread::spawn(move || {
+                let mut buffer = vec![0; 1 << 16];
+                while let Ok(n @ 1..) = answers.read(&mut buffer) {
+                    if muted.load(Ordering::SeqCst) > 0 && back.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = back.shutdown(Shutdown::Both);
+            });
+            let (mut requests, mut forward) = (client, server);
+            let mut buffer = vec![0; 1 << 20];
+            while let Ok(n @ 1..) = requests.read(&mut buffer) {
+                let last = left.fetch_sub(1, Ordering::SeqCst) <= 1;
+                if (!last || deliver) && forward.write_all(&buffer[..n]).is_err() {
+                    break;
+                }
+                if last {
+                    thread::sleep(Duration::from_millis(60)); // tempo de o servidor atender
+                    break;
+                }
+            }
+            let _ = (forward.shutdown(Shutdown::Both), requests.shutdown(Shutdown::Both));
+        });
+        Cutter { address, allowed }
+    }
+}
+
+/// Conexao derrubada em cada pedido de um `execute_many`, antes de o pedido chegar e depois dele,
+/// antes da resposta: ou grava tudo ou nada, e o driver nunca afirma o que nao sabe.
+#[test]
+fn vivo_a_batch_cut_at_every_request_is_all_or_nothing() {
+    const ROWS: i32 = 3000;
+    let Some(db) = TestDb::new("queda") else { return };
+    let mut conn = db.connect("");
+    conn.execute_batch("CREATE TABLE T (CASO INTEGER, N INTEGER, V VARCHAR(200))").unwrap();
+    let mut case = 0;
+    for deliver in [false, true] {
+        let mut outcomes = Vec::new();
+        for allowed in 1.. {
+            case += 1;
+            let cutter = Cutter::new(deliver);
+            let host = format!("@{}/", env::var("FIREBIRD_TEST_HOST").unwrap());
+            let url = db.url("socket_timeout=10").replace(&host, &format!("@{}/", cutter.address));
+            let mut cut = Connection::connect(&url).unwrap();
+            let mut stmt = cut.prepare("INSERT INTO T VALUES (?, ?, ?)").unwrap();
+            cutter.allowed.store(allowed, Ordering::SeqCst);
+            let text = "v".repeat(200);
+            let result = stmt.execute_many((0..ROWS).map(|n| (case, n, &text[..])));
+            cutter.allowed.store(0, Ordering::SeqCst);
+            drop(stmt);
+            let broken = cut.is_broken();
+            drop(cut);
+            thread::sleep(Duration::from_millis(60));
+            let sql = "SELECT COUNT(*) FROM T WHERE CASO = ?";
+            let saved: i64 = conn.prepare(sql).unwrap().query((case,)).unwrap().next().unwrap().get(0).unwrap();
+            assert!(saved == 0 || saved == i64::from(ROWS), "pedido {allowed}, entregue={deliver}: {saved} linhas");
+            let Err(e) = result else {
+                assert_eq!(saved, i64::from(ROWS));
+                break;
+            };
+            assert!(broken, "pedido {allowed}, entregue={deliver}: {e:?}");
+            assert_eq!(e.transaction, BatchTransaction::Unknown, "pedido {allowed}, entregue={deliver}: {e:?}");
+            outcomes.push((e.phase, saved != 0));
+        }
+        eprintln!("queda, pedido entregue={deliver}: {outcomes:?}");
+        assert!(outcomes.len() >= 2, "o lote inteiro coube num pedido: nada foi cortado no meio");
+        // Gravado sem o driver saber: so quando o commit chegou e a resposta se perdeu.
+        assert_eq!(outcomes.iter().filter(|(_, saved)| *saved).count(), usize::from(deliver), "{outcomes:?}");
+        assert!(outcomes.iter().all(|(phase, saved)| !saved || *phase == BatchPhase::Finish), "{outcomes:?}");
     }
 }

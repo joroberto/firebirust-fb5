@@ -599,6 +599,62 @@ fn an_abandoned_command_never_stays_pending_with_the_work_of_another() {
     server.verify();
 }
 
+/// O mesmo, com o commit recusado: ninguem ve o erro, entao a conexao e inutilizada em vez de levar
+/// a gravacao para o proximo commit. Recusado o proprio comando, nada dele ficou e ela segue boa.
+#[test]
+fn a_refused_commit_nobody_saw_ends_the_connection() {
+    let refused = || response(0, &crate::wireprotocol::fluxo_de_fio::gds_error());
+    for ready_before_abandoning in [false, true] {
+        let server = FakeServer::new(vec![
+            Step::Expect(immediate(TRANS, "A")),
+            Step::Pause(Duration::from_millis(60)),
+            Step::Send(ok(1)),
+            Step::Expect(end(OP_COMMIT)),
+            Step::Send(refused()),
+            Step::Closed,
+        ]);
+        let mut conn = connect_with_pending_work(&server);
+        let mut sent = conn.execute_batch("A");
+        assert!(poll_once(&mut sent).is_pending());
+        thread::sleep(Duration::from_millis(if ready_before_abandoning { 200 } else { 20 }));
+        drop(sent);
+        assert!(block_on(conn.commit()).is_err(), "pronto={ready_before_abandoning}: confirmou o que ninguem viu");
+        assert!(conn.is_broken(), "pronto={ready_before_abandoning}");
+        drop(conn);
+        server.verify();
+    }
+    // com quem chamou a ver o erro, a transacao e dele
+    let server = FakeServer::new(vec![
+        Step::Expect(immediate(TRANS, "A")),
+        Step::Send(ok(1)),
+        Step::Expect(end(OP_COMMIT)),
+        Step::Send(refused()),
+        Step::Expect(end(OP_ROLLBACK)),
+        Step::Send(ok(1)),
+    ]);
+    let mut conn = connect_with_pending_work(&server);
+    assert!(block_on(conn.execute_batch("A")).is_err());
+    block_on(conn.rollback()).unwrap();
+    drop(conn);
+    server.verify();
+    // comando recusado
+    let server = FakeServer::new(vec![
+        Step::Expect(immediate(TRANS, "A")),
+        Step::Pause(Duration::from_millis(60)),
+        Step::Send(refused()),
+        Step::Expect(end(OP_COMMIT)),
+        Step::Send(ok(1)),
+    ]);
+    let mut conn = connect_with_pending_work(&server);
+    let mut sent = conn.execute_batch("A");
+    assert!(poll_once(&mut sent).is_pending());
+    thread::sleep(Duration::from_millis(20));
+    drop(sent);
+    block_on(conn.commit()).unwrap();
+    drop(conn);
+    server.verify();
+}
+
 /// `panic` na funcao de `query_each`: como na sincrona, chega a quem chamou, a transacao e desfeita
 /// e a conexao segue boa.
 #[test]
@@ -1151,6 +1207,73 @@ fn closing_the_pool_does_not_wait_for_the_server() {
         returned(&pool); // com `getting` ainda guardada: a vaga nao depende de quem a pediu
         assert_eq!((opened.load(Ordering::SeqCst), pool.available_count()), (1, 0), "validate={validate}");
     }
+}
+
+/// Tarefa de um executor que a retoma dentro do proprio aviso.
+struct Inline {
+    task: Mutex<Option<Pending<'static, Result<PoolGuardAsync, Error>>>>,
+    /// Quantos avisos estao um dentro do outro, e o maximo que chegou a haver.
+    depth: Arc<(AtomicUsize, AtomicUsize)>,
+}
+impl Wake for Inline {
+    fn wake(self: Arc<Self>) {
+        let depth = self.depth.0.fetch_add(1, Ordering::SeqCst) + 1;
+        self.depth.1.fetch_max(depth, Ordering::SeqCst);
+        let task = self.task.lock().unwrap().take();
+        if let Some(mut task) = task
+            && Pin::new(&mut task).poll(&mut Context::from_waker(&self.clone().into())).is_pending()
+        {
+            *self.task.lock().unwrap() = Some(task);
+        }
+        self.depth.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Uma vaga devolvida no meio do fechamento nao passa de um em um pela fila inteira, cada aviso
+/// dentro do anterior: com muita gente esperando, a pilha acabaria.
+#[test]
+fn closing_with_a_long_queue_does_not_nest_the_wakers() {
+    let (pool, _) = pool_with(PoolOptions::new().max_size(2), Duration::from_millis(60), |_| Vec::new());
+    let guard = Mutex::new(Some(block_on(pool.get()).unwrap()));
+    // o primeiro avisado (abrindo uma conexao) devolve outra vaga, com os da fila ainda por avisar
+    let mut first = pool.get();
+    let returns = meddler(move || drop(guard.lock().unwrap().take().map(PoolGuardAsync::take)), || ());
+    assert!(Pin::new(&mut first).poll(&mut Context::from_waker(&returns)).is_pending());
+    let depth = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+    for _ in 0..50 {
+        let task = Arc::new(Inline { task: Mutex::new(Some(pool.get())), depth: depth.clone() });
+        task.wake();
+    }
+    assert_eq!(pool.test_waiting(), 50);
+    pool.close();
+    assert!(depth.1.load(Ordering::SeqCst) <= 2, "{} avisos encaixados", depth.1.load(Ordering::SeqCst));
+    drop(first);
+    returned(&pool);
+}
+
+/// Fechado o pool, a vaga devolvida nao fica com quem estava na fila e ainda nao foi retomado.
+#[test]
+fn a_closed_pool_drains_without_help_from_who_was_waiting() {
+    let pool = pool_of(1, |_| Vec::new());
+    let guard = block_on(pool.get()).unwrap();
+    let mut waiting = pool.get();
+    assert!(poll_once(&mut waiting).is_pending());
+    pool.close();
+    drop(guard);
+    returned(&pool);
+    assert!(matches!(poll_once(&mut waiting), Poll::Ready(Err(Error::PoolError(_)))));
+}
+
+/// Fechado enquanto o `poll` que daria a conexao ja corria: ela nao e entregue.
+#[test]
+fn a_poll_already_running_does_not_deliver_after_the_close() {
+    let pool = pool_of(1, |_| Vec::new());
+    drop(block_on(pool.get()).unwrap());
+    returned(&pool);
+    pool.test_close_during_next_poll();
+    assert!(matches!(poll_once(&mut pool.get()), Poll::Ready(Err(Error::PoolError(_)))));
+    returned(&pool);
+    assert_eq!(pool.available_count(), 0);
 }
 
 /// Fechado entre a vaga ser entregue, sem conexao, e ser retirada: ninguem abre outra.

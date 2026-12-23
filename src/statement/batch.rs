@@ -41,7 +41,8 @@ pub struct BatchSummary {
 #[derive(Debug)]
 pub struct BatchError {
     pub phase: BatchPhase,
-    /// A linha de parametros que falhou (a partir de 0), quando se sabe qual foi.
+    /// A linha de parametros que falhou (a partir de 0), quando se sabe qual foi. No lote nativo o
+    /// servidor nao diz a linha de um valor que nao se converte para o tipo da coluna.
     pub row: Option<usize>,
     pub error: Error,
     /// Falha ao desfazer ou ao soltar o lote, depois de `error`.

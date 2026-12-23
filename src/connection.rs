@@ -48,7 +48,9 @@ pub struct Connection {
     /// A transacao padrao e um snapshot mantido (`hold_snapshot`): o autocommit nao a encerra.
     held: std::cell::Cell<bool>,
     /// Ligado pela versao assincrona quando largam a operacao em curso.
-    pub(crate) interrupted: std::cell::RefCell<Arc<AtomicBool>>,
+    interrupted: std::cell::RefCell<Arc<AtomicBool>>,
+    /// O comando em curso, com autocommit, executou sobre o trabalho por confirmar de outro.
+    joined: std::cell::Cell<bool>,
     conn_params: ConnParams,
     conn_options: HashMap<String, String>,
 }
@@ -114,6 +116,7 @@ impl Connection {
             dirty: std::cell::Cell::new(false),
             held: std::cell::Cell::new(false),
             interrupted: Default::default(),
+            joined: Default::default(),
             conn_params,
             conn_options,
         }
@@ -167,8 +170,35 @@ impl Connection {
         if self.dirty.get() {
             self.check_interrupt()?;
             self.interrupted.take();
+            self.joined.set(true);
         }
         Ok(())
+    }
+
+    /// `result` da execucao: recusada pelo servidor, nada do comando ficou na transacao.
+    pub(crate) fn executed<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        if matches!(result, Err(Error::FirebirdError(_))) {
+            self.joined.set(false);
+        }
+        result
+    }
+
+    /// Comeca um comando de quem pode larga-lo no meio, avisando por `interrupted`.
+    pub(crate) fn begin_interruptible(&self, interrupted: Arc<AtomicBool>) {
+        self.interrupted.replace(interrupted);
+        self.joined.set(false);
+    }
+
+    pub(crate) fn end_interruptible(&self) {
+        self.interrupted.take();
+    }
+
+    /// Ninguem viu como acabou o ultimo comando. Se o que ele gravou ainda estiver por confirmar,
+    /// junto com o trabalho de outro, entraria sem aviso no proximo commit: a conexao e inutilizada.
+    pub(crate) fn result_was_lost(&self) {
+        if self.joined.get() && self.dirty.get() {
+            self.mark_broken();
+        }
     }
 
     pub(crate) fn finish_autocommit(&self) -> Result<(), Error> {
@@ -294,6 +324,7 @@ impl Connection {
         if trans.is_some() {
             return executed;
         }
+        let executed = self.executed(executed);
         // Commit recusado: sem o rollback, o que foi gravado iria no commit do proximo comando.
         let ended = executed.and_then(|_| self.finish_autocommit());
         if ended.is_err() {

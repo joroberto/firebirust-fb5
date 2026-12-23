@@ -25,6 +25,9 @@ use super::decfloat;
 use super::error::ValueError;
 use super::*;
 
+/// Charset (byte baixo do subtipo de uma coluna de texto) dos bytes sem conversao.
+const CHARSET_OCTETS: i32 = 1;
+
 pub(crate) struct XSQLVar {
     pub sqltype: u32,
     pub sqlscale: i32,
@@ -120,6 +123,10 @@ impl XSQLVar {
             )));
         }
         match self.sqltype {
+            // CHARACTER SET OCTETS (BINARY, VARBINARY): bytes, que nao passam por texto sem perda
+            SQL_TYPE_TEXT | SQL_TYPE_VARYING if self.sqlsubtype & 0xff == CHARSET_OCTETS => {
+                Ok(CellValue::BlobBinary(raw_value.to_vec()))
+            }
             SQL_TYPE_TEXT => Ok(CellValue::Text(utils::bytes_to_rtrim_str(raw_value))),
             SQL_TYPE_VARYING => Ok(CellValue::Varying(utils::bytes_to_str(raw_value))),
             // NUMERIC/DECIMAL (escala != 0) em qualquer largura: valor * 10^escala, conversao
@@ -197,6 +204,20 @@ mod tests {
         x.sqlscale = scale;
         x.sqllen = 8;
         x
+    }
+
+    /// Bytes nao sao texto: `C3 A9` e `E9` virariam o mesmo "é", e o espaco do fim sumiria.
+    #[test]
+    fn octets_come_back_as_the_same_bytes() {
+        for (sqltype, bytes) in [
+            (SQL_TYPE_TEXT, &[0xe9, 0, b' '][..]),
+            (SQL_TYPE_TEXT, &[0xc3, 0xa9, b' ']),
+            (SQL_TYPE_VARYING, b"ab "),
+            (SQL_TYPE_VARYING, b""),
+        ] {
+            let octets = XSQLVar { sqlsubtype: 1, sqllen: 3, ..column(sqltype, 0) };
+            assert_eq!(octets.value(bytes).unwrap(), CellValue::BlobBinary(bytes.to_vec()));
+        }
     }
 
     /// Tamanho no fio de cada tipo: `CHAR` e o declarado; -1 = vem com o proprio tamanho.
