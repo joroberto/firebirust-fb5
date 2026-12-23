@@ -31,6 +31,8 @@ mod ddl_extractor;
 mod decfloat;
 mod errmsgs;
 mod error;
+#[cfg(test)]
+mod fake_server;
 mod param;
 mod params;
 pub mod pool;

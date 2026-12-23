@@ -104,6 +104,20 @@ pub(crate) fn should_autocommit(autocommit: bool, explicit: Option<i32>) -> bool
     autocommit && explicit.is_none()
 }
 
+/// Cursor aberto no servidor: fecha (`DSQL_CLOSE`) ao sair de escopo, por qualquer caminho (fim,
+/// erro no meio das linhas, BLOB que nao deu para ler, panic). Com ele aberto o servidor recusa
+/// executar o statement de novo. Canal que ja falhou: nada e enviado.
+struct OpenCursor<'conn> {
+    conn: &'conn Connection,
+    stmt_handle: i32,
+}
+
+impl Drop for OpenCursor<'_> {
+    fn drop(&mut self) {
+        self.conn._free_statement(self.stmt_handle, DSQL_CLOSE);
+    }
+}
+
 pub struct Statement<'conn> {
     conn: &'conn Connection,
     /// Transacao explicita do statement; `None` = a padrao da conexao (aberta sob demanda).
@@ -246,13 +260,14 @@ impl Statement<'_> {
         if opens_cursor(self.stmt_type) {
             // Pipeline execute+fetch: sends both ops before reading responses
             let blr = self.calc_blr()?;
-            let (first_batch, more_data) = self.conn._execute_and_fetch(
+            self.conn._execute_and_request_rows(
                 trans,
                 self.stmt_handle,
                 self.params.as_slice(),
                 &blr,
-                &self.xsqlda,
             )?;
+            let cursor = OpenCursor { conn: self.conn, stmt_handle: self.stmt_handle };
+            let (first_batch, more_data) = self.conn._read_rows(&self.xsqlda)?;
             rows.extend(first_batch);
 
             // Fetch remaining rows if more data available
@@ -267,7 +282,7 @@ impl Statement<'_> {
             }
 
             self.resolve_blobs(&mut rows, trans)?;
-            self.conn._free_statement(self.stmt_handle, DSQL_CLOSE);
+            drop(cursor);
             self.last_affected = Some(rows.len());
             // Autocommit na transacao padrao: fim da leitura encerra a transacao.
             if should_autocommit(self.autocommit, self.explicit_trans) {

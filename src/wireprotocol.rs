@@ -71,7 +71,7 @@ pub struct WireProtocol {
 
     pub(crate) db_handle: i32,
 
-    protocol_version: i32,
+    pub(crate) protocol_version: i32,
     accept_architecture: i32,
     pub(crate) accept_type: u32,
     pub(crate) lazy_response_count: i32,
@@ -600,14 +600,6 @@ impl WireProtocol {
         self.accept_architecture = utils::bytes_to_buint32(&self.recv_packets(4)?) as i32;
         self.accept_type = utils::bytes_to_buint32(&self.recv_packets(4)?);
 
-        // Enable compression IMMEDIATELY after accept if negotiated
-        // Compression must be enabled BEFORE encryption (compression wraps the encrypted stream)
-        let want_compress = options.get("compress").map_or(false, |v| v == "true" || v == "1");
-        if want_compress && (self.accept_type & PFLAG_COMPRESS) != 0 {
-            debug_print!("Wire compression enabled (before crypt)");
-            self.channel.enable_compression();
-        }
-
         if !(opcode == OP_COND_ACCEPT || opcode == OP_ACCEPT_DATA) {
             return Err(protocol_error("operacao inesperada no aceite da conexao"));
         }
@@ -630,6 +622,14 @@ impl WireProtocol {
         ln = utils::bytes_to_buint32(&self.recv_packets(4)?) as usize;
         ln = self.bounded(ln, MAX_HANDSHAKE_FIELD)?;
         self.recv_packets_alignment(ln)?;
+
+        // O aceite inteiro vem SEM compressao; ela vale da proxima resposta em diante (o servidor
+        // liga depois do envio) e antes da cifra (comprime e depois cifra).
+        let want_compress = options.get("compress").map_or(false, |v| v == "true" || v == "1");
+        if want_compress && (self.accept_type & PFLAG_COMPRESS) != 0 {
+            debug_print!("Wire compression enabled (before crypt)");
+            self.channel.enable_compression();
+        }
 
         if self.accept_plugin_name != "Srp" && self.accept_plugin_name != "Srp256" {
             return Err(protocol_error("plugin de autenticacao nao suportado"));
@@ -1544,14 +1544,15 @@ impl WireProtocol {
     /// Execute + fetch no mesmo envio (1 ida e volta a menos). Se o execute falha, a resposta
     /// do fetch ja pedido ainda vem atras: e consumida (com prazo curto) para o fio nao ficar
     /// com resposta orfa; se nao der, o canal e inutilizado. O erro devolvido e o do execute.
-    pub fn execute_and_fetch(
+    /// Com `Ok` o cursor esta aberto no servidor e as linhas pedidas sao lidas por
+    /// `op_fetch_response`.
+    pub fn execute_and_request_rows(
         &mut self,
         stmt_handle: i32,
         trans_handle: i32,
         params: &[(Vec<u8>, Vec<u8>, bool)],
         blr: &Vec<u8>,
-        xsqlda: &[XSQLVar],
-    ) -> Result<(Vec<Vec<CellValue>>, bool), Error> {
+    ) -> Result<(), Error> {
         self.op_execute(stmt_handle, trans_handle, params)?;
         self.op_fetch(stmt_handle, blr)?;
         if let Err(e) = self.op_response() {
@@ -1563,7 +1564,7 @@ impl WireProtocol {
             }
             return Err(e);
         }
-        self.op_fetch_response(xsqlda)
+        Ok(())
     }
 
     pub fn op_detach(&mut self) -> Result<(), Error> {
@@ -2059,6 +2060,71 @@ pub(crate) mod fluxo_de_fio {
         WireProtocol::new(&params, &options).unwrap()
     }
 
+    pub(crate) fn allocate_request() -> Vec<u8> {
+        [u32b(OP_ALLOCATE_STATEMENT), u32b(0)].concat()
+    }
+    pub(crate) fn prepare_request(stmt: i32, trans: i32, sql: &str) -> Vec<u8> {
+        let mut items = vec![ISC_INFO_SQL_STMT_TYPE];
+        items.extend(info_sql_select_describe_vars());
+        [
+            u32b(OP_PREPARE_STATEMENT),
+            u32b(trans as u32),
+            u32b(stmt as u32),
+            u32b(3),
+            xdr(sql.as_bytes()),
+            xdr(&items),
+            u32b(BUFFER_LEN),
+        ]
+        .concat()
+    }
+
+    /// Aceite do servidor (op_cond_accept, Srp, sem dados de autenticacao).
+    fn accept_frame(accept_type: u32) -> Vec<u8> {
+        let mut v = u32b(OP_COND_ACCEPT);
+        v.extend([0xff, 0xff, 0x80, 17]);
+        v.extend(u32b(1));
+        v.extend(u32b(accept_type));
+        v.extend(xdr(b"")); // dados de autenticacao
+        v.extend(xdr(b"Srp"));
+        v.extend(u32b(0)); // ainda nao autenticado
+        v.extend(xdr(b"chaves")); // "skip keys", com enchimento
+        v
+    }
+
+    /// O servidor manda o aceite INTEIRO sem compressao e so depois liga (`server.cpp`,
+    /// `port->send(send); port_flags |= PORT_compressed`). Entregue um byte por vez, o aceite tem
+    /// de ser lido como veio; a partir da resposta seguinte, comprimida.
+    #[test]
+    fn compression_starts_only_after_the_whole_accept_frame() {
+        use crate::compression::WireCompressor;
+        use crate::fake_server::{FakeServer, Step};
+        let refusal = response(0, &gds_error());
+        let compressed = WireCompressor::new().compress(&refusal).unwrap();
+        for (compress, accept_type, reply) in [
+            ("true", PTYPE_LAZY_SEND | PFLAG_COMPRESS, compressed),
+            ("false", PTYPE_LAZY_SEND, refusal.clone()),
+            ("true", PTYPE_LAZY_SEND, refusal), // servidor que nao aceitou comprimir
+        ] {
+            let server = FakeServer::new(vec![
+                Step::SendByteByByte(accept_frame(accept_type)),
+                Step::Skip, // op_cont_auth
+                Step::Send(reply),
+            ]);
+            let mut wp = server.wire();
+            let mut options = HashMap::new();
+            options.insert("compress".to_owned(), compress.to_owned());
+            let one = BigInt::from(1);
+            let result = wp.parse_connect_response("u", "p", &options, &one, &one);
+            match result {
+                Err(Error::FirebirdError(e)) => assert!(e.message.contains("arithmetic"), "{}", e.message),
+                other => panic!("compress={compress}: esperava a recusa do servidor, veio {other:?}"),
+            }
+            wp.mark_channel_failed(); // nada de detach comprimido no fim do roteiro
+            drop(wp);
+            server.verify();
+        }
+    }
+
     #[test]
     fn warning_and_os_error_tags_are_consumed_so_the_next_frame_stays_aligned() {
         // Aviso puro (isc_arg_warning + codigo + argumento) NAO e erro e nao deixa bytes.
@@ -2162,7 +2228,8 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(response(9, &[]));
         let mut wp = wire(bytes, 3);
         wp.lazy_response_count = 1;
-        let (rows, more) = wp.execute_and_fetch(1, 1, &[], &vec![], &[]).unwrap();
+        wp.execute_and_request_rows(1, 1, &[], &vec![]).unwrap();
+        let (rows, more) = wp.op_fetch_response(&[]).unwrap();
         assert!(rows.is_empty() && !more);
         assert!(!wp.channel_failed());
         assert_eq!(wp.op_response().unwrap().0, 9, "fio desalinhado");
@@ -2309,7 +2376,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(response(0, &gds_error()));
         bytes.extend(response(9, &[]));
         let mut wp = wire(bytes, 3);
-        let result = wp.execute_and_fetch(1, 1, &[], &vec![], &[]);
+        let result = wp.execute_and_request_rows(1, 1, &[], &vec![]);
         assert!(matches!(result, Err(Error::FirebirdError(_))));
         assert_eq!(wp.op_response().unwrap().0, 9, "resposta orfa do fetch ficou no fio");
         assert!(!wp.channel_failed());
@@ -2320,7 +2387,7 @@ pub(crate) mod fluxo_de_fio {
         // So o erro do execute; a resposta do fetch nao chega: prazo curto e canal inutilizado.
         let mut wp = wire(response(0, &gds_error()), 30);
         let started = Instant::now();
-        assert!(wp.execute_and_fetch(1, 1, &[], &vec![], &[]).is_err());
+        assert!(wp.execute_and_request_rows(1, 1, &[], &vec![]).is_err());
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         assert!(wp.channel_failed());
     }

@@ -202,6 +202,22 @@ impl Connection {
     }
 
     #[cfg(test)]
+    pub(crate) fn for_test(
+        wire: WireProtocol,
+        conn_params: ConnParams,
+        conn_options: HashMap<String, String>,
+    ) -> Connection {
+        Connection {
+            wp: RefCell::new(wire),
+            trans_handle: std::cell::Cell::new(-1),
+            dirty: std::cell::Cell::new(false),
+            held: std::cell::Cell::new(false),
+            conn_params,
+            conn_options,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_next_response_handle(&self) -> i32 {
         self.wp.borrow_mut().op_response().unwrap().0
     }
@@ -443,17 +459,24 @@ impl Connection {
     }
 
     /// Pipeline execute+fetch: sends both ops before reading any response.
-    /// Saves 1 network round-trip per SELECT query.
-    pub(crate) fn _execute_and_fetch(
+    /// Saves 1 network round-trip per SELECT query. `Ok` = cursor aberto; as linhas pedidas sao
+    /// lidas por `_read_rows`.
+    pub(crate) fn _execute_and_request_rows(
         &self,
         trans_handle: i32,
         stmt_handle: i32,
         params: &[(Vec<u8>, Vec<u8>, bool)],
         blr: &Vec<u8>,
+    ) -> Result<(), Error> {
+        let mut wp = self.wp.borrow_mut();
+        wp.execute_and_request_rows(stmt_handle, trans_handle, params, blr)
+    }
+
+    pub(crate) fn _read_rows(
+        &self,
         xsqlda: &[XSQLVar],
     ) -> Result<(Vec<Vec<CellValue>>, bool), Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.execute_and_fetch(stmt_handle, trans_handle, params, blr, xsqlda)
+        self.wp.borrow_mut().op_fetch_response(xsqlda)
     }
 
     #[cfg(test)]
@@ -556,14 +579,7 @@ pub(crate) mod tests_tx {
 
     pub(crate) fn connection(bytes: Vec<u8>) -> Connection {
         let (params, options) = ConnParams::from_url("firebird://u:p@127.0.0.1:1/db").unwrap();
-        Connection {
-            wp: RefCell::new(wire(bytes, 3)),
-            trans_handle: std::cell::Cell::new(-1),
-            dirty: std::cell::Cell::new(false),
-            held: std::cell::Cell::new(false),
-            conn_params: params,
-            conn_options: options,
-        }
+        Connection::for_test(wire(bytes, 3), params, options)
     }
 
     fn records(insert: u32) -> Vec<u8> {
@@ -654,6 +670,149 @@ pub(crate) mod tests_tx {
             assert_eq!(stmt.rowcount(), 1);
         }
         assert!(conn.trans_handle.get() >= 0, "commit que falhou nao esquece a transacao");
+    }
+
+    // ---- cursor sempre fechado (servidor com roteiro) ----
+
+    use crate::fake_server::{FakeServer, Step, join};
+    use crate::wireprotocol::fluxo_de_fio::{allocate_request, prepare_request, u32b, xdr};
+    use crate::statement::columns_blr;
+
+    const STMT: u32 = 5;
+    const TRANS: i32 = 77;
+    const SELECT: &str = "SELECT C FROM T";
+
+    fn info_item(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        v.extend((value.len() as u16).to_le_bytes());
+        v.extend(value);
+        v
+    }
+
+    /// Describe de um statement com uma coluna de saida `(tipo, tamanho)`.
+    fn describe_one_column(stmt_type: u32, sqltype: u32, sqllen: u32) -> Vec<u8> {
+        let mut v = info_item(ISC_INFO_SQL_STMT_TYPE, &stmt_type.to_le_bytes());
+        v.push(ISC_INFO_SQL_SELECT);
+        v.extend(info_item(ISC_INFO_SQL_DESCRIBE_VARS, &1u32.to_le_bytes()));
+        v.extend(info_item(ISC_INFO_SQL_SQLDA_SEQ, &1u32.to_le_bytes()));
+        v.extend(info_item(ISC_INFO_SQL_TYPE, &(sqltype + 1).to_le_bytes()));
+        v.extend(info_item(ISC_INFO_SQL_LENGTH, &sqllen.to_le_bytes()));
+        v.extend(info_item(ISC_INFO_SQL_ALIAS, b"C"));
+        v.push(ISC_INFO_SQL_DESCRIBE_END);
+        v.push(ISC_INFO_END);
+        v
+    }
+
+    fn one_column_blr(sqltype: u32, sqllen: i32) -> Vec<u8> {
+        let mut x = XSQLVar::new();
+        x.sqltype = sqltype;
+        x.sqllen = sqllen;
+        columns_blr(&[x]).unwrap()
+    }
+
+    fn execute_request(trans: i32) -> Vec<u8> {
+        [OP_EXECUTE, STMT, trans as u32, 0, 0, 0, 0].iter().flat_map(|n| u32b(*n)).collect()
+    }
+    fn fetch_request(blr: &[u8]) -> Vec<u8> {
+        join(&[u32b(OP_FETCH), u32b(STMT), xdr(blr), u32b(0), u32b(400)])
+    }
+    fn free_request(mode: u32) -> Vec<u8> {
+        join(&[u32b(OP_FREE_STATEMENT), u32b(STMT), u32b(mode)])
+    }
+    fn row_header(status: u32, count: u32) -> Vec<u8> {
+        join(&[u32b(OP_FETCH_RESPONSE), u32b(status), u32b(count)])
+    }
+    fn integer_row(n: i32) -> Vec<u8> {
+        join(&[row_header(0, 1), vec![0; 4], n.to_be_bytes().to_vec()])
+    }
+    fn prepare_steps(describe: &[u8]) -> [Step; 2] {
+        [
+            Step::Expect(join(&[allocate_request(), prepare_request(-1, TRANS, SELECT)])),
+            Step::Send(join(&[response(STMT, &[]), response_buf(0, describe, &[])])),
+        ]
+    }
+
+    #[test]
+    fn a_failed_later_fetch_closes_the_cursor_so_the_statement_can_run_again() {
+        let blr = one_column_blr(SQL_TYPE_LONG, 4);
+        let mut steps = Vec::from(prepare_steps(&describe_one_column(ISC_INFO_SQL_STMT_SELECT, SQL_TYPE_LONG, 4)));
+        steps.extend([
+            Step::Expect(join(&[execute_request(TRANS), fetch_request(&blr)])),
+            Step::Send(join(&[response(0, &[]), integer_row(1), row_header(0, 0)])),
+            Step::Expect(fetch_request(&blr)),
+            Step::Send(response(0, &gds_error())),
+            Step::Expect(free_request(1)), // o cursor nao fica aberto no servidor
+            Step::Expect(join(&[execute_request(TRANS), fetch_request(&blr)])),
+            Step::Send(join(&[
+                response(0, &[]), // do fechamento
+                response(0, &[]),
+                integer_row(2),
+                row_header(100, 0),
+            ])),
+            Step::Expect(free_request(1)),
+            Step::Expect(free_request(2)),
+        ]);
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection();
+        {
+            let mut stmt = conn._prepare(SELECT, Some(TRANS), false).unwrap();
+            match stmt.query(()) {
+                Err(Error::FirebirdError(e)) => assert!(e.message.contains("arithmetic"), "{}", e.message),
+                other => panic!("esperava o erro do fetch, veio {:?}", other.map(|_| ()).err()),
+            }
+            let rows: Vec<i32> = stmt.query_map((), |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+            assert_eq!(rows, [2]);
+        }
+        drop(conn);
+        server.verify();
+    }
+
+    #[test]
+    fn a_blob_that_cannot_be_read_closes_the_cursor_and_returns_the_blob_error() {
+        let blr = one_column_blr(SQL_TYPE_BLOB, 8);
+        let mut steps = Vec::from(prepare_steps(&describe_one_column(ISC_INFO_SQL_STMT_SELECT, SQL_TYPE_BLOB, 8)));
+        steps.extend([
+            Step::Expect(join(&[execute_request(TRANS), fetch_request(&blr)])),
+            Step::Send(join(&[
+                response(0, &[]),
+                row_header(0, 1),
+                vec![0; 4],
+                vec![9; 8], // id do BLOB
+                row_header(100, 0),
+            ])),
+            Step::Expect(join(&[u32b(OP_OPEN_BLOB2), u32b(0), u32b(TRANS as u32), vec![9; 8]])),
+            Step::Send(response(0, &gds_error())),
+            Step::Expect(free_request(1)),
+            Step::Expect(free_request(2)),
+        ]);
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection();
+        {
+            let mut stmt = conn._prepare(SELECT, Some(TRANS), false).unwrap();
+            assert!(matches!(stmt.query(()), Err(Error::FirebirdError(ref e)) if e.message.contains("arithmetic")));
+        }
+        drop(conn);
+        server.verify();
+    }
+
+    /// Execute recusado: nao ha cursor, entao nao ha o que fechar.
+    #[test]
+    fn a_refused_execute_does_not_send_a_cursor_close() {
+        let blr = one_column_blr(SQL_TYPE_LONG, 4);
+        let mut steps = Vec::from(prepare_steps(&describe_one_column(ISC_INFO_SQL_STMT_SELECT, SQL_TYPE_LONG, 4)));
+        steps.extend([
+            Step::Expect(join(&[execute_request(TRANS), fetch_request(&blr)])),
+            Step::Send(join(&[response(0, &gds_error()), response(0, &gds_error())])),
+            Step::Expect(free_request(2)),
+        ]);
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection();
+        {
+            let mut stmt = conn._prepare(SELECT, Some(TRANS), false).unwrap();
+            assert!(stmt.query(()).is_err());
+        }
+        drop(conn);
+        server.verify();
     }
 
     fn describe_of(stmt_type: u32) -> Vec<u8> {
