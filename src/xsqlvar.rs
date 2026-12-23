@@ -100,6 +100,15 @@ impl XSQLVar {
         }
     }
 
+    /// Celula de uma coluna BLOB com o conteudo (ou, enquanto nao foi lido, com o id).
+    pub(crate) fn blob_cell(&self, bytes: Vec<u8>) -> CellValue {
+        if self.sqlsubtype == 1 {
+            CellValue::BlobText(bytes)
+        } else {
+            CellValue::BlobBinary(bytes)
+        }
+    }
+
     pub fn value(&self, raw_value: &[u8]) -> Result<CellValue, ValueError> {
         // Tamanho fixo do tipo conferido antes de ler: valor curto vindo do fio e erro, nunca panic.
         let want = self.io_length();
@@ -159,11 +168,7 @@ impl XSQLVar {
             SQL_TYPE_FLOAT => Ok(CellValue::Float(utils::bytes_to_f32(raw_value))),
             SQL_TYPE_DOUBLE => Ok(CellValue::Double(utils::bytes_to_f64(raw_value))),
             SQL_TYPE_BOOLEAN => Ok(CellValue::Boolean(raw_value.first().is_some_and(|b| *b != 0))),
-            SQL_TYPE_BLOB => Ok(if self.sqlsubtype == 1 {
-                CellValue::BlobText(raw_value.to_vec())
-            } else {
-                CellValue::BlobBinary(raw_value.to_vec())
-            }),
+            SQL_TYPE_BLOB => Ok(self.blob_cell(raw_value.to_vec())),
             SQL_TYPE_NULL => Ok(CellValue::Null),
             SQL_TYPE_DEC_FIXED => Ok(CellValue::Decimal(decfloat::decimal_fixed_to_decimal(
                 raw_value,

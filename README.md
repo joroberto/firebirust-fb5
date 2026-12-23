@@ -63,6 +63,14 @@ After answering, the server reads one more batch of the same size on its own. So
 SELECT list, selectable procedures and the like run further ahead of the rows you have received. If the SQL contains
 the word `LOCK` the driver never asks for more than 400.
 
+#### Protocol version: `max_protocol`
+
+The driver offers protocols 13 (Firebird 3) to 19 (Firebird 5.0.3+) and the server picks the newest it knows.
+`?max_protocol=N` (13 to 19) limits the offer, for testing or to work around a server.
+
+With protocol 19 every BLOB of up to about 64 KB arrives together with its row, with no request of its own. Larger ones,
+and all of them on older servers, are read from the server when the query runs.
+
 ### Execute SQL
 
 ```rust

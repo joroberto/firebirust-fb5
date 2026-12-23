@@ -279,6 +279,7 @@ pub(crate) const OP_ROLLBACK: u32 = 31;
 pub(crate) const OP_OPEN_BLOB: u32 = 35;
 pub(crate) const OP_GET_SEGMENT: u32 = 36;
 pub(crate) const OP_PUT_SEGMENT: u32 = 37;
+pub(crate) const OP_CANCEL_BLOB: u32 = 38;
 pub(crate) const OP_CLOSE_BLOB: u32 = 39;
 pub(crate) const OP_INFO_DATABASE: u32 = 40;
 pub(crate) const OP_INFO_TRANSACTION: u32 = 42;
@@ -320,6 +321,7 @@ pub(crate) const OP_ABORT_AUX_CONNECTION: u32 = 95;
 pub(crate) const OP_CRYPT: u32 = 96;
 pub(crate) const OP_CRYPT_KEY_CALLBACK: u32 = 97;
 pub(crate) const OP_COND_ACCEPT: u32 = 98;
+pub(crate) const OP_INLINE_BLOB: u32 = 114;
 
 pub(crate) const CNCT_USER: u8 = 1;
 pub(crate) const CNCT_PASSWD: u8 = 2;
@@ -407,3 +409,5 @@ mod test_async;
 mod tests;
 #[cfg(test)]
 mod tests_timezone;
+#[cfg(test)]
+mod tests_vivos;

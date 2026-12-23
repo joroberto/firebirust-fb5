@@ -441,7 +441,8 @@ pub fn guess_wire_crypt(buf: &[u8]) -> Result<(Vec<u8>, Vec<u8>), &'static str> 
                 return Ok((b"ChaCha64".to_vec(), rest.to_vec()));
             }
         }
-    } else if available_plugins.contains(&"ChaCha") {
+    }
+    if available_plugins.contains(&"ChaCha") {
         for nonce in &plugin_nonce {
             if nonce.len() >= 7 && &nonce[0..7] == b"ChaCha\x00" {
                 return Ok((
@@ -450,10 +451,24 @@ pub fn guess_wire_crypt(buf: &[u8]) -> Result<(Vec<u8>, Vec<u8>), &'static str> 
                 ));
             }
         }
-    } else if available_plugins.contains(&"Arc4") {
+    }
+    if available_plugins.contains(&"Arc4") {
         return Ok((b"Arc4".to_vec(), vec![]));
     }
     Ok((vec![], vec![]))
+}
+
+/// Ate o protocolo 15 o servidor lista ChaCha mas nao manda a semente dela: vale a proxima da
+/// lista, nunca seguir sem cifra.
+#[test]
+fn guess_wire_crypt_skips_a_cipher_whose_nonce_did_not_come() {
+    let list = b"ChaCha64 ChaCha Arc4";
+    let mut block = [&[1, list.len() as u8], &list[..]].concat();
+    assert_eq!(guess_wire_crypt(&block).unwrap(), (b"Arc4".to_vec(), vec![]));
+    block.extend([&[3, 19], &b"ChaCha\x00abcdefghijkl"[..]].concat());
+    assert_eq!(guess_wire_crypt(&block).unwrap(), (b"ChaCha".to_vec(), b"abcdefghijkl".to_vec()));
+    block.extend([&[3, 17], &b"ChaCha64\x0012345678"[..]].concat());
+    assert_eq!(guess_wire_crypt(&block).unwrap(), (b"ChaCha64".to_vec(), b"12345678".to_vec()));
 }
 
 #[test]

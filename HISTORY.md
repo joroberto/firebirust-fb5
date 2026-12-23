@@ -7,7 +7,13 @@
 - The cursor is always closed when reading rows or a BLOB fails; the statement can be executed again.
 - The pool discards a connection whose rollback was refused when it is returned.
 
+- With a server that lists a cipher without its nonce (protocols 13 to 15 on Firebird 4+), the next cipher in the list
+  is used; the connection used to go on unencrypted.
+
 ### Performance (same results, same API)
+- Protocols 18 and 19: BLOBs of up to about 64 KB come with the row. New option `max_protocol` (13 to 19).
+- Larger BLOBs: open and first segment in one packet, then four 64 KB requests at a time (it was one of 8 KB).
+- BLOBs are written in groups of up to 256 KB per packet, closed together with the last one.
 - Values are decoded straight from the receive buffer: a 72,000-row query went from 906 to 125 ms of CPU.
 - allocate + prepare, execute + row count and close cursor + commit each travel in one packet.
 - The column descriptor is sent only with the first request of each execution.

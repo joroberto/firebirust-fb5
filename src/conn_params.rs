@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 
 use super::error::UrlError;
-use super::wireprotocol::DEFAULT_FETCH_SIZE;
+use super::wireprotocol::{DEFAULT_FETCH_SIZE, NEWEST_PROTOCOL, OLDEST_PROTOCOL};
 use percent_encoding::percent_decode;
 use url::Url;
 
@@ -98,6 +98,11 @@ impl ConnParams {
         if !fetch_size.parse::<u32>().is_ok_and(|n| (1..=1000).contains(&n)) {
             return Err(UrlError::InvalidValue("fetch_size".to_string(), fetch_size.clone()));
         }
+        if let Some(v) = options.get("max_protocol")
+            && !v.parse::<u32>().is_ok_and(|n| (OLDEST_PROTOCOL..=NEWEST_PROTOCOL).contains(&n))
+        {
+            return Err(UrlError::InvalidValue("max_protocol".to_string(), v.clone()));
+        }
         // page_size so vale como u32: erro de URL aqui, nao panic na hora de criar o banco.
         if let Some(v) = options.get("page_size") {
             if v.parse::<u32>().is_err() {
@@ -161,6 +166,17 @@ fn url_without_host_empty_password_or_bad_page_size_never_panics() {
             matches!(ConnParams::from_url(&url), Err(UrlError::InvalidValue(_, _))),
             "{bad}"
         );
+    }
+}
+
+#[test]
+fn max_protocol_goes_from_13_to_19() {
+    let parse = |value: &str| ConnParams::from_url(&format!("firebird://u:p@localhost/db?max_protocol={value}"));
+    for good in ["13", "17", "19"] {
+        assert_eq!(parse(good).unwrap().1["max_protocol"], good);
+    }
+    for bad in ["12", "20", "", "x"] {
+        assert!(matches!(parse(bad), Err(UrlError::InvalidValue(name, _)) if name == "max_protocol"), "{bad}");
     }
 }
 

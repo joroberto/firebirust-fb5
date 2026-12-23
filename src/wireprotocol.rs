@@ -24,7 +24,7 @@
 
 use hex;
 use num_bigint::BigInt;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::prelude::*;
 
 use super::cellvalue::CellValue;
@@ -38,6 +38,18 @@ const PLUGIN_NAME_LIST: &str = "Srp256,Srp";
 const BUFFER_LEN: u32 = 8192;
 const MAX_CHAR_LENGTH: usize = 32767;
 const BLOB_SEGMENT_SIZE: usize = 32000;
+/// Gravacao de BLOB: bytes por envio.
+const BLOB_WRITE_GROUP: usize = 8 * BLOB_SEGMENT_SIZE;
+/// Leitura de BLOB: bytes por pedido e pedidos por envio.
+const BLOB_READ_SIZE: u32 = 65535;
+const BLOB_READ_GROUP: usize = 4;
+/// Maior BLOB que vem junto da linha (o limite do servidor).
+const MAX_INLINE_BLOB: usize = 65535;
+/// "O ultimo objeto criado" (`INVALID_OBJECT` do servidor). So com respostas adiadas, so para ler.
+const LAST_OBJECT: i32 = -1;
+
+pub(crate) const OLDEST_PROTOCOL: u32 = 13;
+pub(crate) const NEWEST_PROTOCOL: u32 = 19;
 
 /// Buffer de saida que cresceu alem disto por causa de um valor grande devolve a memoria.
 const WRITE_BUFFER_KEEP: usize = 256 * 1024;
@@ -68,6 +80,22 @@ fn info_sql_select_describe_vars() -> [u8; 13] {
     ]
 }
 
+/// Versoes do protocolo oferecidas ao servidor, da mais antiga a mais nova; ele fica com a de maior
+/// peso que conhece. `?max_protocol=` corta a lista.
+fn protocol_list(options: &HashMap<String, String>) -> Vec<Vec<u8>> {
+    let compress = options.get("compress").is_some_and(|v| v == "true" || v == "1");
+    let max_type = if compress { PTYPE_LAZY_SEND | PFLAG_COMPRESS } else { PTYPE_LAZY_SEND };
+    // Ja validado em `ConnParams::from_url`.
+    let newest = options.get("max_protocol").and_then(|v| v.parse().ok()).unwrap_or(NEWEST_PROTOCOL);
+    (OLDEST_PROTOCOL..=newest)
+        .map(|version| {
+            // versao, arquitetura generica, tipo minimo e maximo, peso
+            let entry = [0xffff_8000 | version, 1, 0, max_type, (version - 9) * 2];
+            entry.iter().flat_map(|n| n.to_be_bytes()).collect()
+        })
+        .collect()
+}
+
 pub struct WireProtocol {
     write_buf: Vec<u8>,
     /// Linhas por pedido (`?fetch_size=`).
@@ -89,6 +117,8 @@ pub struct WireProtocol {
 
     // Time Zone
     timezone: String,
+
+    inline_blobs: InlineBlobs,
 }
 
 /// Leitor com limites do buffer de info do describe: falta de byte e `None`, nunca panic.
@@ -339,11 +369,75 @@ const MAX_TEXT: usize = 65536;
 const MAX_RESPONSE_BUF: usize = 16 * 1024 * 1024;
 const MAX_HANDSHAKE_FIELD: usize = 65536;
 const MAX_BLOB_BYTES: usize = 1 << 30;
-const MAX_EMPTY_SEGMENTS: usize = 16;
+/// Respostas seguidas sem nenhum byte e sem fim, na leitura de BLOB.
+const MAX_EMPTY_ANSWERS: usize = 16;
 
 /// Prazo de leitura/escrita das operacoes de limpeza (detach, rollback, free) numa conexao
 /// que ainda parece saudavel.
 const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Sem prazo de socket configurado: quanto esperar pelo resto de respostas depois de um erro e por
+/// um envio que pode encontrar o servidor ocupado respondendo.
+#[cfg(not(test))]
+const LEFTOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const LEFTOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Junta os pedacos `[tamanho: 2 bytes LE][dados]` em `blob`; `false` = nao fecham exatos.
+fn append_segments(mut raw: &[u8], blob: &mut Vec<u8>) -> bool {
+    while let Some((size, rest)) = raw.split_first_chunk::<2>() {
+        let Some((segment, rest)) = rest.split_at_checked(u16::from_le_bytes(*size) as usize) else {
+            return false;
+        };
+        blob.extend_from_slice(segment);
+        raw = rest;
+    }
+    raw.is_empty()
+}
+
+/// BLOBs que o servidor mandou junto da linha que vem a seguir (protocolo 19). Vale para UMA linha:
+/// o mesmo BLOB noutra linha vem de novo.
+#[derive(Default)]
+struct InlineBlobs {
+    /// (transacao, id, conteudo), na ordem das colunas.
+    entries: VecDeque<(i32, [u8; 8], Vec<u8>)>,
+    bytes: usize,
+}
+
+impl InlineBlobs {
+    /// Teto por linha, contando um custo fixo por BLOB. O que passa nao e guardado: a celula fica
+    /// pendente e o conteudo e lido do servidor.
+    const LIMIT: usize = 10 * 1024 * 1024;
+    const ENTRY_COST: usize = 64;
+
+    fn store(&mut self, trans_handle: i32, id: [u8; 8], content: Vec<u8>) {
+        let cost = content.len() + Self::ENTRY_COST;
+        if self.bytes + cost <= Self::LIMIT {
+            self.bytes += cost;
+            self.entries.push_back((trans_handle, id, content));
+        }
+    }
+
+    /// O servidor manda uma copia para cada coluna que repete o BLOB: cada celula leva a sua.
+    fn take(&mut self, trans_handle: i32, id: &[u8; 8]) -> Option<Vec<u8>> {
+        let i = self.entries.iter().position(|(t, b, _)| *t == trans_handle && b == id)?;
+        self.entries.remove(i).map(|(_, _, content)| content)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+/// Linhas de uma resposta.
+pub(crate) struct Batch {
+    pub(crate) rows: Vec<Vec<CellValue>>,
+    pub(crate) more: bool,
+    /// Celulas (linha em `rows`, coluna) que ainda tem o id do BLOB em vez do conteudo.
+    pub(crate) pending: Vec<(usize, usize)>,
+}
 
 /// Falha de protocolo (servidor fora do esperado): erro comum, nunca panic.
 fn protocol_error(message: &str) -> Error {
@@ -381,6 +475,7 @@ impl WireProtocol {
             accept_plugin_name: "".to_string(),
             auth_data: None,
             timezone: option_params["timezone"].to_string(),
+            inline_blobs: InlineBlobs::default(),
             // Ja validado em `ConnParams::from_url`.
             fetch_size: option_params
                 .get("fetch_size")
@@ -820,11 +915,11 @@ impl WireProtocol {
         params: &[(Vec<u8>, Vec<u8>, bool)],
         blr: &[u8],
         xsqlda: &[XSQLVar],
-    ) -> Result<Vec<CellValue>, Error> {
+    ) -> Result<Batch, Error> {
         self.op_execute2(stmt_handle, trans_handle, params, blr)?;
-        let row = self.op_sql_response(xsqlda)?;
+        let answer = self.op_sql_response(trans_handle, xsqlda)?;
         self.op_response()?;
-        Ok(row)
+        Ok(answer)
     }
 
     pub fn get_blob_segments(
@@ -839,10 +934,24 @@ impl WireProtocol {
         result
     }
 
-    fn read_blob(&mut self, blob_id: &Vec<u8>, trans_handle: i32) -> Result<Vec<u8>, Error> {
-        self.op_open_blob2(blob_id, trans_handle)?;
-        let (blob_handle, _, _) = self.op_response()?;
-        match self.read_blob_segments(blob_handle) {
+    fn is_lazy(&self) -> bool {
+        (self.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND
+    }
+
+    fn read_blob(&mut self, blob_id: &[u8], trans_handle: i32) -> Result<Vec<u8>, Error> {
+        // Com respostas adiadas o 1o pedaco vai pedido junto com a abertura.
+        let first = usize::from(self.is_lazy());
+        self.pack_open_blob2(blob_id, trans_handle);
+        self.pack_get_segments(LAST_OBJECT, first);
+        self.send_packets()?;
+        let blob_handle = match self.op_response() {
+            Ok((handle, _, _)) => handle,
+            Err(e) => {
+                self.skip_responses(first);
+                return Err(e);
+            }
+        };
+        match self.read_blob_segments(blob_handle, first) {
             Ok(blob) => {
                 self.close_blob(blob_handle)?;
                 Ok(blob)
@@ -855,46 +964,72 @@ impl WireProtocol {
         }
     }
 
-    fn read_blob_segments(&mut self, blob_handle: i32) -> Result<Vec<u8>, Error> {
+    /// Le ate o fim; `requested` pedacos ja foram pedidos.
+    fn read_blob_segments(&mut self, blob_handle: i32, mut requested: usize) -> Result<Vec<u8>, Error> {
         let mut blob: Vec<u8> = Vec::new();
-        let mut more_data: i32 = 1;
+        let mut finished = false;
         let mut empty_in_a_row = 0;
-        while more_data != 2 {
-            self.op_get_segment(blob_handle)?;
-            let (more, _, buf) = self.op_response()?;
-            more_data = more;
-            let before = blob.len();
-            let mut i: usize = 0;
-            while i < buf.len() {
-                let ln = match buf.get(i..i + 2) {
-                    Some(h) => utils::bytes_to_uint16(h) as usize,
-                    None => return Err(self.describe_fail("segmento de BLOB truncado")),
+        loop {
+            // O grupo inteiro e lido antes de qualquer outra coisa.
+            for left in (0..requested).rev() {
+                let (state, _, buf) = match self.op_response() {
+                    Ok(answer) => answer,
+                    Err(e) => {
+                        self.skip_responses(left);
+                        return Err(e);
+                    }
                 };
-                let Some(segment) = buf.get(i + 2..i + 2 + ln) else {
+                if !append_segments(&buf, &mut blob) {
                     return Err(self.describe_fail("segmento de BLOB truncado"));
-                };
-                blob.extend_from_slice(segment);
-                i += ln + 2;
-            }
-            if blob.len() > MAX_BLOB_BYTES {
-                return Err(self.describe_fail("BLOB acima do limite"));
-            }
-            // Resposta sem dado e sem fim: servidor que nao progride nao prende o laco.
-            if blob.len() == before && more_data != 2 {
-                empty_in_a_row += 1;
-                if empty_in_a_row > MAX_EMPTY_SEGMENTS {
-                    return Err(self.describe_fail("BLOB sem progresso"));
                 }
-            } else {
-                empty_in_a_row = 0;
+                if blob.len() > MAX_BLOB_BYTES {
+                    return Err(self.describe_fail("BLOB acima do limite"));
+                }
+                // 2 = fim, e os pedacos desta resposta valem; os pedidos seguintes voltam vazios.
+                finished |= state == 2;
+                empty_in_a_row = if buf.is_empty() { empty_in_a_row + 1 } else { 0 };
+            }
+            if finished {
+                return Ok(blob);
+            }
+            // Servidor que nao manda nada e nao termina nao prende o laco.
+            if empty_in_a_row >= MAX_EMPTY_ANSWERS {
+                return Err(self.describe_fail("BLOB sem progresso"));
+            }
+            requested = BLOB_READ_GROUP;
+            self.pack_get_segments(blob_handle, requested);
+            self.send_packets()?;
+        }
+    }
+
+    /// Le e descarta `n` respostas que ja nao interessam (depois de um erro), com prazo mesmo sem
+    /// prazo de socket. Falha de rede ou de protocolo inutiliza o canal, como sempre.
+    fn skip_responses(&mut self, n: usize) {
+        if n == 0 || self.channel.is_failed() {
+            return;
+        }
+        self.channel.ensure_read_timeout(LEFTOVER_TIMEOUT);
+        for _ in 0..n {
+            let _ = self.op_response();
+        }
+        self.end_cleanup();
+    }
+
+    /// Le as `n` respostas de um grupo, todas; devolve o primeiro erro.
+    fn read_responses(&mut self, n: usize) -> Result<(), Error> {
+        for left in (0..n).rev() {
+            if let Err(e) = self.op_response() {
+                self.skip_responses(left);
+                return Err(e);
             }
         }
-        Ok(blob)
+        Ok(())
     }
 
     fn close_blob(&mut self, blob_handle: i32) -> Result<(), Error> {
-        self.op_close_blob(blob_handle)?;
-        if (self.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
+        self.pack_close_blob(blob_handle);
+        self.send_packets()?;
+        if self.is_lazy() {
             self.lazy_response_count += 1;
         } else {
             self.op_response()?;
@@ -921,12 +1056,9 @@ impl WireProtocol {
     ) -> Result<(), Error> {
         debug_print!("op_connect()");
 
-        // Check if compression is requested
-        let want_compress = options.get("compress").map_or(false, |v| v == "true" || v == "1");
-
         // Build protocol entries
         // Format: version(4), arch(4), min_type(4), max_type(4), weight(4)
-        let protocols = self.build_protocol_list(want_compress);
+        let protocols = protocol_list(options);
 
         self.pack_u32(OP_CONNECT);
         self.pack_u32(OP_ATTACH);
@@ -948,42 +1080,6 @@ impl WireProtocol {
         self.send_packets()?;
 
         Ok(())
-    }
-
-    /// Build protocol list with optional compression support
-    fn build_protocol_list(&self, want_compress: bool) -> Vec<Vec<u8>> {
-        // Protocol versions we support: 13-17
-        // Each entry: version (negated), arch_type, min_type, max_type, weight
-        let versions = [
-            (13, 8),  // version 13, weight 8
-            (14, 10), // version 14, weight 10
-            (15, 12), // version 15, weight 12
-            (16, 14), // version 16, weight 14
-            (17, 16), // version 17, weight 16
-        ];
-
-        let arch_type: u32 = 1; // Generic
-        let min_type: u32 = 0;
-        let base_max_type: u32 = PTYPE_LAZY_SEND;
-
-        // Add PFLAG_COMPRESS to max_type if compression is wanted
-        let max_type = if want_compress {
-            base_max_type | PFLAG_COMPRESS
-        } else {
-            base_max_type
-        };
-
-        versions.iter().map(|(ver, weight)| {
-            let mut entry = Vec::with_capacity(20);
-            // Version is sent as negated value with high bit set
-            let ver_bytes = (0xffff8000u32 | (*ver as u32)).to_be_bytes();
-            entry.extend_from_slice(&ver_bytes);
-            entry.extend_from_slice(&arch_type.to_be_bytes());
-            entry.extend_from_slice(&min_type.to_be_bytes());
-            entry.extend_from_slice(&max_type.to_be_bytes());
-            entry.extend_from_slice(&(*weight as u32).to_be_bytes());
-            entry
-        }).collect()
     }
 
     pub fn op_create(
@@ -1398,10 +1494,7 @@ impl WireProtocol {
             self.pack_u32(1);
             self.append_bytes(&values);
         }
-        if self.protocol_version >= 16 {
-            // statement timeout
-            self.append_bytes(&vec![0; 4]);
-        }
+        self.pack_execute_extras();
         Ok(())
     }
 
@@ -1413,6 +1506,19 @@ impl WireProtocol {
     ) -> Result<(), Error> {
         self.pack_execute(stmt_handle, trans_handle, params)?;
         self.send_packets()
+    }
+
+    /// Campos do fim de `op_execute`/`op_execute2`, conforme o protocolo.
+    fn pack_execute_extras(&mut self) {
+        if self.protocol_version >= 16 {
+            self.pack_u32(0); // sem prazo para o comando
+        }
+        if self.protocol_version >= 18 {
+            self.pack_u32(0); // cursor comum, so para a frente
+        }
+        if self.protocol_version >= 19 {
+            self.pack_u32(MAX_INLINE_BLOB as u32);
+        }
     }
 
     pub fn op_execute2(
@@ -1444,10 +1550,7 @@ impl WireProtocol {
         }
         self.pack_bytes(output_blr);
         self.pack_u32(0);
-        if self.protocol_version >= 16 {
-            // statement timeout
-            self.append_bytes(&vec![0; 4]);
-        }
+        self.pack_execute_extras();
 
         self.send_packets()?;
         Ok(())
@@ -1482,10 +1585,7 @@ impl WireProtocol {
         self.send_packets()
     }
 
-    pub fn op_fetch_response(
-        &mut self,
-        xsqlda: &[XSQLVar],
-    ) -> Result<(Vec<Vec<CellValue>>, bool), Error> {
+    pub fn op_fetch_response(&mut self, trans_handle: i32, xsqlda: &[XSQLVar]) -> Result<Batch, Error> {
         debug_print!("op_fetch_response()");
         let mut opcode = self.next_opcode()?;
         while opcode == OP_RESPONSE && self.lazy_response_count > 0 {
@@ -1516,11 +1616,10 @@ impl WireProtocol {
 
         let mut status = self.read_u32()?;
         let mut count = self.read_u32()?;
-        let mut rows: Vec<Vec<CellValue>> = Vec::new();
+        let mut batch = Batch { rows: Vec::new(), more: false, pending: Vec::new() };
         let mut nulls = Vec::new();
         while count > 0 {
-            let row = self.read_row(xsqlda, &mut nulls)?;
-            rows.push(row);
+            self.read_row(trans_handle, xsqlda, &mut nulls, &mut batch)?;
             // Cada linha traz o proprio cabecalho: nunca descartar o opcode. Um op_response de
             // erro no meio do fetch (cursor abortado) era lido como "status 0, sem linhas" e
             // o resto do quadro corrompia o fluxo.
@@ -1542,7 +1641,9 @@ impl WireProtocol {
             count = self.read_u32()?;
         }
 
-        Ok((rows, status != 100))
+        self.inline_blobs.clear();
+        batch.more = status != 100;
+        Ok(batch)
     }
 
     /// Execute + fetch no mesmo envio (1 ida e volta a menos). Se o execute falha, a resposta
@@ -1589,14 +1690,11 @@ impl WireProtocol {
         Ok(())
     }
 
-    pub fn op_open_blob2(&mut self, blob_id: &Vec<u8>, trans_handle: i32) -> Result<(), Error> {
-        debug_print!("op_open_blob2()");
+    fn pack_open_blob2(&mut self, blob_id: &[u8], trans_handle: i32) {
         self.pack_u32(OP_OPEN_BLOB2);
         self.pack_u32(0);
         self.pack_u32(trans_handle as u32);
         self.append_bytes(blob_id);
-        self.send_packets()?;
-        Ok(())
     }
 
     pub fn op_create_blob2(&mut self, trans_handle: i32) -> Result<(), Error> {
@@ -1610,30 +1708,20 @@ impl WireProtocol {
         Ok(())
     }
 
-    pub fn op_get_segment(&mut self, blob_handle: i32) -> Result<(), Error> {
-        debug_print!("op_get_segment()");
-        self.pack_u32(OP_GET_SEGMENT);
-        self.pack_u32(blob_handle as u32);
-        self.pack_u32(BUFFER_LEN);
-        self.pack_u32(0);
-        self.send_packets()?;
-
-        Ok(())
+    fn pack_get_segments(&mut self, blob_handle: i32, times: usize) {
+        for _ in 0..times {
+            self.pack_u32(OP_GET_SEGMENT);
+            self.pack_u32(blob_handle as u32);
+            self.pack_u32(BLOB_READ_SIZE);
+            self.pack_u32(0);
+        }
     }
 
-    pub fn op_put_segment(&mut self, blob_handle: i32, seg_data: &[u8]) -> Result<(), Error> {
-        debug_print!("op_put_segment()");
-        let ln = seg_data.len();
+    fn pack_put_segment(&mut self, blob_handle: i32, segment: &[u8]) {
         self.pack_u32(OP_PUT_SEGMENT);
         self.pack_u32(blob_handle as u32);
-        self.pack_u32(ln as u32);
-        self.pack_u32(ln as u32);
-        self.append_bytes(seg_data);
-        let pad_length: usize = (4 - ln % 4) % 4;
-        self.append_bytes(&vec![0; pad_length]);
-        self.send_packets()?;
-
-        Ok(())
+        self.pack_u32(segment.len() as u32);
+        self.pack_bytes(segment);
     }
 
     pub fn op_batch_segments(&mut self, blob_handle: i32, seg_data: &Vec<u8>) -> Result<(), Error> {
@@ -1652,12 +1740,9 @@ impl WireProtocol {
         Ok(())
     }
 
-    pub fn op_close_blob(&mut self, blob_handle: i32) -> Result<(), Error> {
-        debug_print!("op_close_blob()");
+    fn pack_close_blob(&mut self, blob_handle: i32) {
         self.pack_u32(OP_CLOSE_BLOB);
         self.pack_u32(blob_handle as u32);
-        self.send_packets()?;
-        Ok(())
     }
 
     // ===== Event Operations =====
@@ -1751,13 +1836,48 @@ impl WireProtocol {
         }
     }
 
-    /// Proximo opcode de resposta, pulando keepalives (`OP_DUMMY`).
+    /// Proximo opcode de resposta. Pula keepalives (`OP_DUMMY`) e guarda os BLOBs que vem junto da
+    /// linha seguinte; se o que segue nao e linha, eles nao servem para mais nada.
     fn next_opcode(&mut self) -> Result<u32, Error> {
-        let mut opcode = self.read_u32()?;
-        while opcode == OP_DUMMY {
-            opcode = self.read_u32()?;
+        loop {
+            match self.read_u32()? {
+                OP_DUMMY => {}
+                OP_INLINE_BLOB => self.read_inline_blob()?,
+                opcode => {
+                    if opcode != OP_FETCH_RESPONSE && opcode != OP_SQL_RESPONSE {
+                        self.inline_blobs.clear();
+                    }
+                    return Ok(opcode);
+                }
+            }
         }
-        Ok(opcode)
+    }
+
+    fn read_inline_blob(&mut self) -> Result<(), Error> {
+        let trans_handle = self.read_u32()? as i32;
+        let mut id = [0; 8];
+        id.copy_from_slice(self.channel.view(8)?);
+        self.inline_blob_field(|_| true)?; // informacoes do BLOB: nao usadas
+        let mut content = Vec::new();
+        self.inline_blob_field(|raw| {
+            content.reserve_exact(raw.len().saturating_sub(2));
+            append_segments(raw, &mut content)
+        })?;
+        self.inline_blobs.store(trans_handle, id, content);
+        Ok(())
+    }
+
+    /// Campo `[tamanho][dados][enchimento]` do BLOB em linha, conferido antes de ser usado: qualquer
+    /// coisa fora do lugar quer dizer que o fio desalinhou.
+    fn inline_blob_field(&mut self, accept: impl FnOnce(&[u8]) -> bool) -> Result<(), Error> {
+        let length = self.read_u32()? as usize;
+        let length = self.bounded(length, MAX_INLINE_BLOB)?;
+        let (field, padding) = self.channel.view(length.next_multiple_of(4))?.split_at(length);
+        if padding.iter().all(|b| *b == 0) && accept(field) {
+            Ok(())
+        } else {
+            Err(self.describe_fail("BLOB em linha malformado"))
+        }
     }
 
     pub fn op_response(&mut self) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
@@ -1830,14 +1950,30 @@ impl WireProtocol {
 
     /// Uma linha no formato do fio: mapa de nulos (um bit por coluna, sem teto de colunas) e so os
     /// valores nao nulos. Cada valor e lido direto do buffer do canal. `nulls` e reaproveitado
-    /// entre linhas.
-    fn read_row(&mut self, xsqlda: &[XSQLVar], nulls: &mut Vec<u8>) -> Result<Vec<CellValue>, Error> {
+    /// entre linhas. BLOB que veio junto entra pronto; o que nao veio fica anotado em `pending`.
+    fn read_row(
+        &mut self,
+        trans_handle: i32,
+        xsqlda: &[XSQLVar],
+        nulls: &mut Vec<u8>,
+        batch: &mut Batch,
+    ) -> Result<(), Error> {
         nulls.clear();
         nulls.extend_from_slice(self.channel.view_aligned(xsqlda.len().div_ceil(8))?);
         let mut row = Vec::with_capacity(xsqlda.len());
         for (i, x) in xsqlda.iter().enumerate() {
             if nulls[i / 8] & (1u8 << (i % 8)) != 0 {
                 row.push(CellValue::Null);
+                continue;
+            }
+            if x.sqltype == SQL_TYPE_BLOB {
+                let mut id = [0; 8];
+                id.copy_from_slice(self.channel.view(8)?);
+                let content = self.inline_blobs.take(trans_handle, &id).unwrap_or_else(|| {
+                    batch.pending.push((batch.rows.len(), i));
+                    id.to_vec()
+                });
+                row.push(x.blob_cell(content));
                 continue;
             }
             let length = match x.io_length() {
@@ -1857,10 +1993,13 @@ impl WireProtocol {
                 }
             }
         }
-        Ok(row)
+        self.inline_blobs.clear();
+        batch.rows.push(row);
+        Ok(())
     }
 
-    fn op_sql_response(&mut self, xsqlda: &[XSQLVar]) -> Result<Vec<CellValue>, Error> {
+    /// Resposta de linha unica: nenhuma ou uma linha.
+    fn op_sql_response(&mut self, trans_handle: i32, xsqlda: &[XSQLVar]) -> Result<Batch, Error> {
         debug_print!("op_sql_response()");
         let mut opcode = self.next_opcode()?;
         // Respostas lazy pendentes (fechar cursor/statement) chegam ANTES da linha, como no fetch.
@@ -1885,10 +2024,13 @@ impl WireProtocol {
             return Err(protocol_error("opcode inesperado no lugar da linha"));
         }
 
+        let mut batch = Batch { rows: Vec::new(), more: false, pending: Vec::new() };
         if self.read_u32()? == 0 {
-            return Ok(Vec::new());
+            self.inline_blobs.clear();
+        } else {
+            self.read_row(trans_handle, xsqlda, &mut Vec::new(), &mut batch)?;
         }
-        self.read_row(xsqlda, &mut Vec::new())
+        Ok(batch)
     }
 
     pub fn create_blob(&mut self, value: &[u8], trans_handle: i32) -> Result<Vec<u8>, Error> {
@@ -1899,30 +2041,61 @@ impl WireProtocol {
         result
     }
 
+    /// Grava em grupos de pedacos por envio, com o fechamento junto do ultimo. As respostas de um
+    /// grupo sao todas lidas antes do seguinte. O id so e devolvido com o BLOB fechado.
     fn write_blob(&mut self, value: &[u8], trans_handle: i32) -> Result<Vec<u8>, Error> {
         self.op_create_blob2(trans_handle)?;
         let (blob_handle, blob_id, _) = self.op_response()?;
-        let mut sent = Ok(());
-        for chunk in value.chunks(BLOB_SEGMENT_SIZE) {
-            sent = self
-                .op_put_segment(blob_handle, chunk)
-                .and_then(|_| self.op_response().map(|_| ()));
-            if sent.is_err() {
-                break;
+        let mut groups = value.chunks(BLOB_WRITE_GROUP).peekable();
+        loop {
+            let group = groups.next().unwrap_or_default(); // BLOB vazio: so o fechamento
+            let last = groups.peek().is_none();
+            let mut requests = 0;
+            for segment in group.chunks(BLOB_SEGMENT_SIZE) {
+                self.pack_put_segment(blob_handle, segment);
+                requests += 1;
+            }
+            if last {
+                self.pack_close_blob(blob_handle);
+                requests += 1;
+            }
+            self.channel.ensure_write_timeout(SEND_TIMEOUT);
+            let sent = self.send_packets();
+            self.end_cleanup();
+            sent?;
+            if let Err(e) = self.read_responses(requests) {
+                // O fechamento que ja foi (com erro ou nao) nao se repete.
+                if !last {
+                    self.cancel_blob(blob_handle);
+                }
+                return Err(e);
+            }
+            if last {
+                return Ok(blob_id);
             }
         }
-        match sent {
-            Ok(()) => {
-                // Fechamento sincrono: o id so serve depois de o servidor fechar o BLOB.
-                self.op_close_blob(blob_handle)?;
-                self.op_response()?;
-                Ok(blob_id)
-            }
-            Err(e) => {
-                // Erro no meio: o handle nao fica aberto no servidor ate o fim da transacao.
-                self.close_blob_best_effort(blob_handle);
-                Err(e)
-            }
+    }
+
+    /// BLOB com os pedacos exatos do teste (inclusive vazios).
+    #[cfg(test)]
+    pub(crate) fn test_write_segments(&mut self, trans_handle: i32, segments: &[&[u8]]) -> Result<Vec<u8>, Error> {
+        self.op_create_blob2(trans_handle)?;
+        let (blob_handle, blob_id, _) = self.op_response()?;
+        for segment in segments {
+            self.pack_put_segment(blob_handle, segment);
+        }
+        self.pack_close_blob(blob_handle);
+        self.send_packets()?;
+        self.read_responses(segments.len() + 1)?;
+        Ok(blob_id)
+    }
+
+    /// Descarta um BLOB que nao chegou a ser fechado.
+    fn cancel_blob(&mut self, blob_handle: i32) {
+        self.pack_u32(OP_CANCEL_BLOB);
+        self.pack_u32(blob_handle as u32);
+        if self.send_packets().is_ok() {
+            self.skip_responses(1);
         }
     }
 
@@ -2196,7 +2369,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(response(0, &gds_error()));
         let mut wp = wire(bytes, 3);
         assert!(matches!(
-            wp.op_fetch_response(&[]),
+            wp.op_fetch_response(1, &[]),
             Err(Error::FirebirdError(_))
         ));
     }
@@ -2211,7 +2384,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(u32b(100)); // fim do cursor
         bytes.extend(u32b(0));
         let mut wp = wire(bytes, 3);
-        let (rows, more) = wp.op_fetch_response(&[]).unwrap();
+        let Batch { rows, more, .. } = wp.op_fetch_response(1, &[]).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(!more);
     }
@@ -2261,7 +2434,7 @@ pub(crate) mod fluxo_de_fio {
         let mut wp = wire(bytes, 3);
         wp.lazy_response_count = 1;
         wp.execute_and_request_rows(1, 1, &[], &[], 400).unwrap();
-        let (rows, more) = wp.op_fetch_response(&[]).unwrap();
+        let Batch { rows, more, .. } = wp.op_fetch_response(1, &[]).unwrap();
         assert!(rows.is_empty() && !more);
         assert!(!wp.channel_failed());
         assert_eq!(wp.op_response().unwrap().0, 9, "fio desalinhado");
@@ -2486,7 +2659,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(u32b(0));
         let server = FakeServer::new(vec![Step::SendByteByByte(bytes)]);
         let mut wp = server.wire();
-        let (rows, more) = wp.op_fetch_response(&columns).unwrap();
+        let Batch { rows, more, .. } = wp.op_fetch_response(1, &columns).unwrap();
         assert!(!more);
         let full = [
             CellValue::Varying("abcde".into()), CellValue::Text("xy".into()), CellValue::Long(7),
@@ -2536,7 +2709,7 @@ pub(crate) mod fluxo_de_fio {
         let mut wp = wire(bytes, 3);
         let columns = [varying_column(5)];
         assert!(matches!(
-            wp.op_fetch_response(&columns),
+            wp.op_fetch_response(1, &columns),
             Err(Error::FirebirdError(ref e)) if e.message.contains("limite")
         ));
         assert!(wp.channel_failed());
@@ -2555,7 +2728,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend([0u8; 8]);
         let mut wp = wire(bytes, 3);
         assert!(matches!(
-            wp.op_fetch_response(&[column]),
+            wp.op_fetch_response(1, &[column]),
             Err(Error::ValueError(_))
         ));
         assert!(wp.channel_failed());
@@ -2672,6 +2845,7 @@ pub(crate) mod fluxo_de_fio {
         // por fim uma resposta que prova o alinhamento.
         let mut bytes = response(3, &[]);
         bytes.extend(response(0, &gds_error()));
+        bytes.extend(join(&vec![response(0, &gds_error()); 3])); // o resto do grupo
         bytes.extend(response(0, &[])); // resposta do op_close_blob de limpeza
         bytes.extend(response(9, &[]));
         let mut wp = wire(bytes, 3);
@@ -2704,11 +2878,31 @@ pub(crate) mod fluxo_de_fio {
         ));
     }
 
+    /// Acima do teto por linha o BLOB nao e guardado: a celula fica para ser lida do servidor.
+    #[test]
+    fn inline_blobs_of_one_row_have_a_memory_limit_that_counts_empty_ones() {
+        for size in [0, MAX_INLINE_BLOB] {
+            let mut blobs = InlineBlobs::default();
+            let fits = InlineBlobs::LIMIT / (size + InlineBlobs::ENTRY_COST);
+            for i in 0..=fits as u64 {
+                blobs.store(1, i.to_be_bytes(), vec![0; size]);
+            }
+            let kept = |blobs: &mut InlineBlobs, i: usize| blobs.take(1, &(i as u64).to_be_bytes()).is_some();
+            assert!(!kept(&mut blobs, fits), "{size}");
+            assert!(kept(&mut blobs, fits - 1), "{size}");
+            blobs.clear();
+            blobs.store(1, [9; 8], vec![0; size]);
+            assert!(blobs.take(2, &[9; 8]).is_none(), "outra transacao");
+            assert!(blobs.take(1, &[9; 8]).is_some(), "espaco devolvido");
+        }
+    }
+
     #[test]
     fn well_formed_blob_is_read_whole() {
         let mut bytes = response(3, &[]);
         bytes.extend(response_buf(1, &[3, 0, b'a', b'b', b'c', 2, 0, b'd', b'e'], &[]));
         bytes.extend(response_buf(2, &[1, 0, b'f'], &[])); // 2 = fim
+        bytes.extend(join(&vec![response(2, &[]); 2])); // pedidos do grupo depois do fim
         bytes.extend(response(0, &[])); // close
         bytes.extend(response(9, &[]));
         let mut wp = wire(bytes, 3);
@@ -2862,7 +3056,7 @@ pub(crate) mod fluxo_de_fio {
             }
         }
         let mut wp = wire(bytes, 3);
-        let row = wp.op_sql_response(&columns).unwrap();
+        let row = wp.op_sql_response(1, &columns).unwrap().rows.remove(0);
         assert_eq!(row.len(), 200);
         assert!(matches!(row[150], CellValue::Null));
         assert!(matches!(row[149], CellValue::Short(149)));
@@ -2881,7 +3075,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(response(0, &[]));
         bytes.extend(response(9, &[]));
         let mut wp = wire(bytes, 3);
-        let row = wp.execute_singleton(1, 1, &[], &[], &[column]).unwrap();
+        let row = wp.execute_singleton(1, 1, &[], &[], &[column]).unwrap().rows.remove(0);
         assert!(matches!(row[0], CellValue::Short(7)));
         assert_eq!(wp.op_response().unwrap().0, 9);
         // sem linha (count = 0)
@@ -2891,7 +3085,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(u32b(0));
         bytes.extend(response(0, &[]));
         let mut wp = wire(bytes, 3);
-        assert!(wp.execute_singleton(1, 1, &[], &[], &[column]).unwrap().is_empty());
+        assert!(wp.execute_singleton(1, 1, &[], &[], &[column]).unwrap().rows.is_empty());
     }
 
 
@@ -2960,7 +3154,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(response(9, &[]));
         let mut wp = wire(bytes, 3);
         wp.lazy_response_count = 2;
-        let row = wp.execute_singleton(1, 1, &[], &[], &[column]).unwrap();
+        let row = wp.execute_singleton(1, 1, &[], &[], &[column]).unwrap().rows.remove(0);
         assert!(matches!(row[0], CellValue::Short(7)));
         assert_eq!(wp.lazy_response_count, 0);
         assert_eq!(wp.op_response().unwrap().0, 9, "fio desalinhado");
@@ -3004,6 +3198,171 @@ pub(crate) mod fluxo_de_fio {
         assert!(parse_server_public(&field(257, &long)).is_none());
         let n = "E67D2E994B2F900C3F41F08F5BB2627ED0D49EE1FE767A52EFCD565CD6E768812C3E1E9CE8F0A8BEA6CB13CD29DDEBF7A96D4A93B55D488DF099A15C89DCB0640738EB2CBDD9A8F7BAB561AB1B0DC1C6CDABF303264A08D1BCA932D1F1EE428B619D970F342ABA9A65793B8B2F041AE5364350C16F735F56ECBCA87BD57B29E7";
         assert!(parse_server_public(&field(n.len() as u16, n.as_bytes())).is_none());
+    }
+
+    // ---- pedidos conferidos byte a byte ----
+
+    use crate::fake_server::{FakeServer, Step, join};
+
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| u32b(*v)).collect()
+    }
+
+    /// Protocolo e modo de resposta de um servidor que aceita respostas adiadas.
+    fn lazy_wire(server: &FakeServer, protocol: i32) -> WireProtocol {
+        let mut wp = server.wire();
+        wp.protocol_version = protocol;
+        wp.accept_type = PTYPE_LAZY_SEND;
+        wp
+    }
+
+    /// Prazo do comando a partir do 16, tipo de cursor (sempre 0) a partir do 18 e tamanho do
+    /// BLOB em linha a partir do 19.
+    #[test]
+    fn execute_carries_the_extra_fields_of_each_protocol() {
+        for (protocol, extra) in [(15, &[][..]), (16, &[0]), (17, &[0]), (18, &[0, 0]), (19, &[0, 0, 65535])] {
+            let blr = [5, 2, 4, 0, 0];
+            let server = FakeServer::new(vec![
+                Step::Expect(join(&[words(&[OP_EXECUTE, 5, 77, 0, 0, 0]), words(extra)])),
+                Step::Send(response(0, &[])),
+                Step::Expect(join(&[words(&[OP_EXECUTE2, 5, 77, 0, 0, 0]), xdr(&blr), u32b(0), words(extra)])),
+                Step::Send(response(0, &[])),
+            ]);
+            let mut wp = lazy_wire(&server, protocol);
+            wp.op_execute(5, 77, &[]).unwrap();
+            wp.op_response().unwrap();
+            wp.op_execute2(5, 77, &[], &blr).unwrap();
+            wp.op_response().unwrap();
+            drop(wp);
+            server.verify();
+        }
+    }
+
+    /// O servidor escolhe o de maior peso que conhece: o mais novo tem de pesar mais.
+    #[test]
+    fn the_newest_protocol_weighs_most_and_max_protocol_cuts_the_list() {
+        let offered = |extra: &str| {
+            let url = format!("firebird://u:p@127.0.0.1/db{extra}");
+            let (_, options) = ConnParams::from_url(&url).unwrap();
+            let entries = protocol_list(&options);
+            let number = |e: &Vec<u8>, at: usize| u32::from_be_bytes(e[at..at + 4].try_into().unwrap());
+            entries.iter().map(|e| (number(e, 0) & 0x7fff, number(e, 16))).collect::<Vec<_>>()
+        };
+        let all = offered("");
+        assert_eq!(all.iter().map(|e| e.0).collect::<Vec<_>>(), [13, 14, 15, 16, 17, 18, 19]);
+        assert!(all.windows(2).all(|w| w[0].1 < w[1].1), "{all:?}");
+        assert_eq!(offered("?max_protocol=17"), all[..5]);
+        assert_eq!(offered("?max_protocol=13"), all[..1]);
+    }
+
+    fn put_request(size: usize) -> Vec<u8> {
+        join(&[words(&[OP_PUT_SEGMENT, 4, size as u32]), xdr(&vec![7u8; size])])
+    }
+    fn create_steps() -> Vec<Step> {
+        vec![
+            Step::Expect(words(&[OP_CREATE_BLOB2, 0, 77, 0, 0])),
+            Step::Send(response(4, &[])),
+        ]
+    }
+    fn answers(n: usize) -> Vec<u8> {
+        join(&vec![response(0, &[]); n])
+    }
+    fn other_error() -> Vec<u8> {
+        words(&[ISC_ARG_GDS, 335544344])
+    }
+    /// Grava um BLOB de `size` bytes e confere que a conexao segue alinhada.
+    fn write(steps: Vec<Step>, size: usize) -> Result<Vec<u8>, String> {
+        let mut all = create_steps();
+        all.extend(steps);
+        all.push(Step::Expect(words(&[OP_COMMIT, 77])));
+        all.push(Step::Send(response(9, &[])));
+        let server = FakeServer::new(all);
+        let mut wp = lazy_wire(&server, 19);
+        let result = wp.create_blob(&vec![7u8; size], 77).map_err(|e| format!("{e:?}"));
+        wp.op_commit(77).unwrap();
+        assert_eq!(wp.op_response().unwrap().0, 9, "sobrou ou faltou resposta no fio");
+        drop(wp);
+        server.verify();
+        result
+    }
+
+    #[test]
+    fn a_blob_is_written_in_groups_and_closed_with_the_last_one() {
+        let close = words(&[OP_CLOSE_BLOB, 4]);
+        // vazio: so o fechamento
+        write(vec![Step::Expect(close.clone()), Step::Send(answers(1))], 0).unwrap();
+        // pequeno: tudo num envio
+        write(vec![Step::Expect(join(&[put_request(10), close.clone()])), Step::Send(answers(2))], 10).unwrap();
+        // 600.000 bytes: 8 + 8 + 3 pedacos
+        let group = join(&vec![put_request(32000); 8]);
+        let last = join(&[put_request(32000), put_request(32000), put_request(24000), close]);
+        let id = write(
+            vec![
+                Step::Expect(group.clone()),
+                Step::Send(answers(8)),
+                Step::Expect(group),
+                Step::Send(answers(8)),
+                Step::Expect(last),
+                Step::Send(answers(4)),
+            ],
+            600_000,
+        )
+        .unwrap();
+        assert_eq!(id.len(), 8);
+    }
+
+    /// Pedaco recusado antes do ultimo grupo: le o grupo todo, cancela o BLOB e le a resposta.
+    #[test]
+    fn a_refused_segment_cancels_the_blob_after_reading_the_whole_group() {
+        let refused = join(&[answers(2), response(0, &gds_error()), answers(4), response(0, &other_error())]);
+        let error = write(
+            vec![
+                Step::Expect(join(&vec![put_request(32000); 8])),
+                Step::Send(refused),
+                Step::Expect(words(&[OP_CANCEL_BLOB, 4])),
+                Step::Send(answers(1)),
+            ],
+            300_000,
+        )
+        .unwrap_err();
+        assert!(error.contains("arithmetic"), "{error}");
+    }
+
+    /// No ultimo grupo o fechamento ja foi: nao se manda outro, e o erro dele tambem conta.
+    #[test]
+    fn a_refused_segment_or_close_in_the_last_group_is_returned_without_a_second_close() {
+        let sent = join(&[put_request(32000), put_request(8), words(&[OP_CLOSE_BLOB, 4])]);
+        for (case, reply) in [
+            ("pedaco", join(&[response(0, &gds_error()), answers(1), response(0, &other_error())])),
+            ("fechamento", join(&[answers(2), response(0, &gds_error())])),
+        ] {
+            let error = write(vec![Step::Expect(sent.clone()), Step::Send(reply)], 32008).unwrap_err();
+            assert!(error.contains("arithmetic"), "{case}: {error}");
+        }
+    }
+
+    /// Servidor sem respostas adiadas nao conhece "o ultimo objeto": abre, espera o numero e so
+    /// entao pede os pedacos.
+    #[test]
+    fn without_lazy_answers_the_blob_is_opened_before_the_first_segment_is_requested() {
+        let get = words(&[OP_GET_SEGMENT, 9, 65535, 0]);
+        let server = FakeServer::new(vec![
+            Step::Expect(join(&[words(&[OP_OPEN_BLOB2, 0, 77]), vec![3; 8]])),
+            Step::Send(response(9, &[])),
+            Step::Expect(join(&vec![get; 4])),
+            Step::Send(join(&[
+                response_buf(0, &[1, 0, b'a'], &[]),
+                response_buf(2, &[1, 0, b'b'], &[]),
+                response(2, &[]),
+                response(2, &[]),
+            ])),
+            Step::Expect(words(&[OP_CLOSE_BLOB, 9])),
+            Step::Send(response(0, &[])),
+        ]);
+        let mut wp = server.wire();
+        assert_eq!(wp.get_blob_segments(&vec![3; 8], 77).unwrap(), b"ab");
+        drop(wp);
+        server.verify();
     }
 
     #[test]

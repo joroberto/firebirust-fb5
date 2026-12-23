@@ -162,6 +162,21 @@ impl WireChannel {
         let _ = self.stream.set_write_timeout(Some(limit));
     }
 
+    /// Quem nao configurou prazo de socket ganha um, so ate `restore_timeouts`: leitura do resto
+    /// de respostas que ja nao interessam.
+    pub fn ensure_read_timeout(&self, limit: Duration) {
+        if self.socket_timeout.is_none() {
+            let _ = self.stream.set_read_timeout(Some(limit));
+        }
+    }
+
+    /// Idem, para um envio que pode encontrar o servidor ocupado respondendo.
+    pub fn ensure_write_timeout(&self, limit: Duration) {
+        if self.socket_timeout.is_none() {
+            let _ = self.stream.set_write_timeout(Some(limit));
+        }
+    }
+
     /// Volta aos prazos configurados na conexao (leitura e escrita).
     pub fn restore_timeouts(&self) {
         let _ = self.stream.set_read_timeout(self.socket_timeout);

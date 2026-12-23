@@ -25,7 +25,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use super::cellvalue::CellValue;
 use super::conn_params::ConnParams;
 use super::error::Error;
 use super::params::Params;
@@ -475,7 +474,7 @@ impl Connection {
         params: &[(Vec<u8>, Vec<u8>, bool)],
         blr: &[u8],
         xsqlda: &[XSQLVar],
-    ) -> Result<Vec<CellValue>, Error> {
+    ) -> Result<Batch, Error> {
         let mut wp = self.wp.borrow_mut();
         wp.execute_singleton(stmt_handle, trans_handle, params, blr, xsqlda)
     }
@@ -495,11 +494,29 @@ impl Connection {
         wp.execute_and_request_rows(stmt_handle, trans_handle, params, blr, rows)
     }
 
-    pub(crate) fn _read_rows(
-        &self,
-        xsqlda: &[XSQLVar],
-    ) -> Result<(Vec<Vec<CellValue>>, bool), Error> {
-        self.wp.borrow_mut().op_fetch_response(xsqlda)
+    pub(crate) fn _read_rows(&self, trans_handle: i32, xsqlda: &[XSQLVar]) -> Result<Batch, Error> {
+        self.wp.borrow_mut().op_fetch_response(trans_handle, xsqlda)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_negotiated(&self) -> (i32, u32) {
+        let wp = self.wp.borrow();
+        (wp.protocol_version, wp.accept_type)
+    }
+
+    /// Apaga o banco (de teste) a que esta conexao esta ligada.
+    #[cfg(test)]
+    pub(crate) fn test_drop_database(self) -> Result<(), Error> {
+        let mut wp = self.wp.borrow_mut();
+        wp.op_drop_database()?;
+        let answer = wp.op_response().map(|_| ());
+        wp.mark_channel_failed(); // a conexao acabou junto com o banco
+        answer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_write_segments(&self, trans_handle: i32, segments: &[&[u8]]) -> Result<Vec<u8>, Error> {
+        self.wp.borrow_mut().test_write_segments(trans_handle, segments)
     }
 
     #[cfg(test)]
@@ -514,13 +531,14 @@ impl Connection {
 
     pub(crate) fn _fetch(
         &self,
+        trans_handle: i32,
         stmt_handle: i32,
         rows: u32,
         xsqlda: &[XSQLVar],
-    ) -> Result<(Vec<Vec<CellValue>>, bool), Error> {
+    ) -> Result<Batch, Error> {
         let mut wp = self.wp.borrow_mut();
         wp.op_fetch(stmt_handle, &[], rows)?;
-        wp.op_fetch_response(xsqlda)
+        wp.op_fetch_response(trans_handle, xsqlda)
     }
 
     pub(crate) fn _get_blob_segments(
@@ -908,6 +926,286 @@ pub(crate) mod tests_tx {
             server.verify();
         }
     }
+
+    // ---- BLOB ----
+
+    const TEXT: u32 = 1;
+    const BINARY: u32 = 0;
+
+    /// Describe com uma coluna BLOB para cada subtipo.
+    fn describe_blobs(stmt_type: u32, subtypes: &[u32]) -> Vec<u8> {
+        let mut v = info_item(ISC_INFO_SQL_STMT_TYPE, &stmt_type.to_le_bytes());
+        v.push(ISC_INFO_SQL_SELECT);
+        v.extend(info_item(ISC_INFO_SQL_DESCRIBE_VARS, &(subtypes.len() as u32).to_le_bytes()));
+        for (i, subtype) in subtypes.iter().enumerate() {
+            v.extend(info_item(ISC_INFO_SQL_SQLDA_SEQ, &(i as u32 + 1).to_le_bytes()));
+            v.extend(info_item(ISC_INFO_SQL_TYPE, &(SQL_TYPE_BLOB + 1).to_le_bytes()));
+            v.extend(info_item(ISC_INFO_SQL_SUB_TYPE, &subtype.to_le_bytes()));
+            v.extend(info_item(ISC_INFO_SQL_LENGTH, &8u32.to_le_bytes()));
+            v.push(ISC_INFO_SQL_DESCRIBE_END);
+        }
+        v.push(ISC_INFO_END);
+        v
+    }
+    fn blobs_blr(columns: usize) -> Vec<u8> {
+        let column = |_| {
+            let mut x = XSQLVar::new();
+            x.sqltype = SQL_TYPE_BLOB;
+            x.sqllen = 8;
+            x
+        };
+        columns_blr(&(0..columns).map(column).collect::<Vec<_>>()).unwrap()
+    }
+    /// No protocolo 19 o execute diz ate que tamanho o BLOB pode vir junto da linha.
+    fn execute_request_19() -> Vec<u8> {
+        join(&[execute_request(TRANS), u32b(0), u32b(65535)])
+    }
+    fn inline_blob(trans: i32, id: u8, data: &[u8]) -> Vec<u8> {
+        join(&[u32b(OP_INLINE_BLOB), u32b(trans as u32), vec![id; 8], xdr(b"info."), xdr(data)])
+    }
+    fn segments(parts: &[&[u8]]) -> Vec<u8> {
+        parts.iter().flat_map(|p| [&(p.len() as u16).to_le_bytes()[..], p].concat()).collect()
+    }
+    /// Mapa de nulos e os ids dos BLOBs da linha.
+    fn blob_cells(ids: &[Option<u8>]) -> Vec<u8> {
+        let mut v = vec![0u8; 4];
+        for (i, id) in ids.iter().enumerate() {
+            match id {
+                Some(id) => v.extend([*id; 8]),
+                None => v[i / 8] |= 1 << (i % 8),
+            }
+        }
+        v
+    }
+    fn blob_row(ids: &[Option<u8>]) -> Vec<u8> {
+        join(&[row_header(0, 1), blob_cells(ids)])
+    }
+    fn get_request(blob: i32) -> Vec<u8> {
+        join(&[u32b(OP_GET_SEGMENT), u32b(blob as u32), u32b(65535), u32b(0)])
+    }
+    /// Abrir e pedir o 1o pedaco no mesmo envio: o pedaco e "do ultimo objeto criado".
+    fn open_and_get_request(id: u8) -> Vec<u8> {
+        join(&[u32b(OP_OPEN_BLOB2), u32b(0), u32b(TRANS as u32), vec![id; 8], get_request(-1)])
+    }
+    fn close_blob_request(blob: u32) -> Vec<u8> {
+        join(&[u32b(OP_CLOSE_BLOB), u32b(blob)])
+    }
+    fn error_of(gds: u32) -> Vec<u8> {
+        join(&[u32b(ISC_ARG_GDS), u32b(gds)])
+    }
+    /// Conexao no protocolo 19 com um statement preparado na transacao explicita `TRANS`.
+    fn with_blob_statement(steps: Vec<Step>, stmt_type: u32, subtypes: &[u32], test: impl FnOnce(&mut Statement<'_>)) {
+        let mut all = Vec::from(prepare_steps(&describe_blobs(stmt_type, subtypes)));
+        all.extend(steps);
+        let server = FakeServer::new(all);
+        let mut conn = server.connection();
+        conn.wp.borrow_mut().protocol_version = 19;
+        test(&mut conn._prepare(SELECT, Some(TRANS), false).unwrap());
+        drop(conn);
+        server.verify();
+    }
+    type TextAndBinary = (Option<String>, Option<Vec<u8>>);
+    fn text_and_binary(stmt: &mut Statement<'_>) -> Result<Vec<TextAndBinary>, Error> {
+        stmt.query_map((), |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+    fn cells(text: Option<&str>, binary: Option<&[u8]>) -> TextAndBinary {
+        (text.map(str::to_owned), binary.map(<[u8]>::to_vec))
+    }
+
+    #[test]
+    fn blobs_sent_with_the_row_need_no_request_of_their_own() {
+        let steps = vec![
+            Step::Expect(join(&[execute_request_19(), fetch_request(&blobs_blr(2))])),
+            Step::Send(join(&[
+                response(0, &[]),
+                inline_blob(TRANS, 1, &segments(&[b"abc", b"de"])),
+                inline_blob(TRANS, 2, &[]), // vazio nao e nulo
+                blob_row(&[Some(1), Some(2)]),
+                // SELECT b, b: o servidor manda duas vezes
+                inline_blob(TRANS, 3, &segments(&[b"x"])),
+                u32b(OP_DUMMY),
+                inline_blob(TRANS, 3, &segments(&[b"x"])),
+                blob_row(&[Some(3), Some(3)]),
+                inline_blob(TRANS, 4, &segments(&[b"", b"fim"])),
+                blob_row(&[None, Some(4)]),
+                row_header(100, 0),
+            ])),
+            Step::Expect(join(&[free_request(1), free_request(2)])),
+        ];
+        with_blob_statement(steps, ISC_INFO_SQL_STMT_SELECT, &[TEXT, BINARY], |stmt| {
+            assert_eq!(
+                text_and_binary(stmt).unwrap(),
+                [
+                    cells(Some("abcde"), Some(b"")),
+                    cells(Some("x"), Some(b"x")),
+                    cells(None, Some(b"fim")),
+                ]
+            );
+        });
+    }
+
+    /// O que veio junto vale so para a linha seguinte e so na transacao dela; o resto e lido.
+    #[test]
+    fn a_blob_that_did_not_come_with_its_row_is_read_from_the_server() {
+        let steps = vec![
+            Step::Expect(join(&[execute_request_19(), fetch_request(&blobs_blr(2))])),
+            Step::Send(join(&[
+                response(0, &[]),
+                inline_blob(TRANS, 1, &segments(&[b"um"])),
+                blob_row(&[Some(1), Some(2)]),
+                inline_blob(TRANS + 1, 3, &segments(&[b"de outra transacao"])),
+                blob_row(&[Some(3), None]),
+                blob_row(&[Some(1), None]),
+                row_header(100, 0),
+            ])),
+            Step::Expect(open_and_get_request(2)),
+            Step::Send(join(&[response(9, &[]), response_buf(2, &segments(&[b"dois"]), &[])])),
+            Step::Expect(join(&[close_blob_request(9), open_and_get_request(3)])),
+            Step::Send(join(&[response(0, &[]), response(8, &[]), response_buf(2, &segments(&[b"tres"]), &[])])),
+            Step::Expect(join(&[close_blob_request(8), open_and_get_request(1)])),
+            Step::Send(join(&[response(0, &[]), response(7, &[]), response_buf(2, &segments(&[b"outra vez"]), &[])])),
+            Step::Expect(join(&[close_blob_request(7), free_request(1), free_request(2)])),
+        ];
+        with_blob_statement(steps, ISC_INFO_SQL_STMT_SELECT, &[TEXT, BINARY], |stmt| {
+            assert_eq!(
+                text_and_binary(stmt).unwrap(),
+                [cells(Some("um"), Some(b"dois")), cells(Some("tres"), None), cells(Some("outra vez"), None)]
+            );
+        });
+    }
+
+    /// Depois do 1o pedaco, quatro pedidos por envio, com o numero real do BLOB.
+    #[test]
+    fn a_large_blob_is_read_in_groups_of_four_requests() {
+        let steps = vec![
+            Step::Expect(join(&[execute_request_19(), fetch_request(&blobs_blr(1))])),
+            Step::Send(join(&[response(0, &[]), blob_row(&[Some(1)]), row_header(100, 0)])),
+            Step::Expect(open_and_get_request(1)),
+            Step::Send(join(&[response(9, &[]), response_buf(0, &segments(&[b"a", b"b"]), &[])])),
+            Step::Expect(join(&vec![get_request(9); 4])),
+            Step::Send(join(&[
+                response_buf(1, &segments(&[b"c"]), &[]),
+                response_buf(0, &segments(&[b"d"]), &[]),
+                response_buf(2, &segments(&[b"e"]), &[]),
+                response_buf(2, &[], &[]), // pedido depois do fim
+            ])),
+            Step::Expect(join(&[close_blob_request(9), free_request(1), free_request(2)])),
+        ];
+        with_blob_statement(steps, ISC_INFO_SQL_STMT_SELECT, &[TEXT], |stmt| {
+            let text: Vec<String> = stmt.query_map((), |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+            assert_eq!(text, ["abcde"]);
+        });
+    }
+
+    /// Erro no meio do grupo: o resto do grupo e lido, o BLOB e fechado e volta o erro.
+    #[test]
+    fn an_error_in_the_middle_of_a_group_reads_the_rest_and_closes_the_blob() {
+        let steps = vec![
+            Step::Expect(join(&[execute_request_19(), fetch_request(&blobs_blr(1))])),
+            Step::Send(join(&[response(0, &[]), blob_row(&[Some(1)]), row_header(100, 0)])),
+            Step::Expect(open_and_get_request(1)),
+            Step::Send(join(&[response(9, &[]), response_buf(0, &segments(&[b"a"]), &[])])),
+            Step::Expect(join(&vec![get_request(9); 4])),
+            Step::Send(join(&[
+                response_buf(0, &segments(&[b"b"]), &[]),
+                response(0, &gds_error()),
+                response_buf(0, &segments(&[b"c"]), &[]),
+                response(0, &error_of(335544344)),
+            ])),
+            Step::Expect(join(&[close_blob_request(9), free_request(1), free_request(2)])),
+        ];
+        with_blob_statement(steps, ISC_INFO_SQL_STMT_SELECT, &[TEXT], |stmt| {
+            assert!(matches!(stmt.query(()), Err(Error::FirebirdError(ref e)) if e.message.contains("arithmetic")));
+            assert!(!stmt.test_connection().is_broken());
+        });
+    }
+
+    /// Sem prazo de socket, o resto de um grupo que falhou ainda tem prazo.
+    #[test]
+    fn the_rest_of_a_failed_group_has_a_deadline_even_without_a_socket_timeout() {
+        let mut steps = Vec::from(prepare_steps(&describe_blobs(ISC_INFO_SQL_STMT_SELECT, &[TEXT])));
+        steps.extend([
+            Step::Expect(join(&[execute_request(TRANS), fetch_request(&blobs_blr(1))])),
+            Step::Send(join(&[response(0, &[]), blob_row(&[Some(1)]), row_header(100, 0)])),
+            Step::Expect(open_and_get_request(1)),
+            Step::Send(response(0, &gds_error())),
+            Step::Pause(Duration::from_millis(1800)),
+        ]);
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection_with("&socket_timeout=0");
+        {
+            let mut stmt = conn._prepare(SELECT, Some(TRANS), false).unwrap();
+            let started = std::time::Instant::now();
+            assert!(matches!(stmt.query(()), Err(Error::FirebirdError(ref e)) if e.message.contains("arithmetic")));
+            assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+        }
+        assert!(conn.is_broken());
+        drop(conn);
+        server.verify();
+    }
+
+    #[test]
+    fn a_malformed_inline_blob_is_an_error_and_breaks_the_connection() {
+        let packet = |info: Vec<u8>, data: Vec<u8>| join(&[u32b(OP_INLINE_BLOB), u32b(TRANS as u32), vec![1; 8], info, data]);
+        let mut dirty_padding = xdr(&segments(&[b"abc"]));
+        *dirty_padding.last_mut().unwrap() = 1;
+        for (case, bad) in [
+            ("segmento maior que os dados", packet(xdr(b""), xdr(&[9, 0, b'a']))),
+            ("tamanho de segmento partido", packet(xdr(b""), xdr(&[1, 0, b'a', 1]))),
+            ("dados acima do limite", packet(xdr(b""), u32b(65536))),
+            ("informacao acima do limite", packet(u32b(65536), vec![])),
+            ("enchimento sujo", packet(xdr(b""), dirty_padding)),
+        ] {
+            let steps = vec![
+                Step::Expect(join(&[execute_request_19(), fetch_request(&blobs_blr(1))])),
+                Step::Send(join(&[response(0, &[]), bad, blob_row(&[Some(1)]), row_header(100, 0)])),
+            ];
+            with_blob_statement(steps, ISC_INFO_SQL_STMT_SELECT, &[TEXT], |stmt| {
+                assert!(stmt.query(()).is_err(), "{case}");
+                assert!(stmt.test_connection().is_broken(), "{case}");
+            });
+        }
+    }
+
+    /// Linha unica (procedure, RETURNING): mesmas regras; o BLOB que veio antes de uma resposta
+    /// sem linha nao serve para a execucao seguinte.
+    #[test]
+    fn a_single_row_answer_follows_the_same_inline_blob_rules() {
+        let execute2 = || {
+            let head = [OP_EXECUTE2, STMT, TRANS as u32, 0, 0, 0].map(u32b).concat();
+            join(&[head, xdr(&blobs_blr(1)), u32b(0), u32b(0), u32b(0), u32b(65535)])
+        };
+        let sql_row = |id: u8| join(&[u32b(OP_SQL_RESPONSE), u32b(1), blob_cells(&[Some(id)])]);
+        let steps = vec![
+            Step::Expect(execute2()),
+            Step::Send(join(&[
+                inline_blob(TRANS, 1, &segments(&[b"velho"])),
+                u32b(OP_SQL_RESPONSE),
+                u32b(0),
+                response(0, &gds_error()),
+            ])),
+            Step::Expect(execute2()),
+            Step::Send(join(&[sql_row(1), response(0, &[])])),
+            Step::Expect(open_and_get_request(1)),
+            Step::Send(join(&[response(9, &[]), response_buf(2, &segments(&[b"novo"]), &[])])),
+            Step::Expect(join(&[close_blob_request(9), execute2()])),
+            Step::Send(join(&[
+                response(0, &[]),
+                inline_blob(TRANS, 2, &segments(&[b"junto"])),
+                sql_row(2),
+                response(0, &[]),
+            ])),
+            Step::Expect(free_request(2)),
+        ];
+        with_blob_statement(steps, ISC_INFO_SQL_STMT_EXEC_PROCEDURE, &[TEXT], |stmt| {
+            assert!(stmt.query(()).is_err());
+            for expected in ["novo", "junto"] {
+                let text: String = stmt.query(()).unwrap().next().unwrap().get(0).unwrap();
+                assert_eq!(text, expected);
+            }
+        });
+    }
+
     fn free_request(mode: u32) -> Vec<u8> {
         join(&[u32b(OP_FREE_STATEMENT), u32b(STMT), u32b(mode)])
     }
@@ -972,8 +1270,9 @@ pub(crate) mod tests_tx {
                 vec![9; 8], // id do BLOB
                 row_header(100, 0),
             ])),
-            Step::Expect(join(&[u32b(OP_OPEN_BLOB2), u32b(0), u32b(TRANS as u32), vec![9; 8]])),
-            Step::Send(response(0, &gds_error())),
+            // O pedaco foi pedido junto: a resposta dele e lida e nao vale nada.
+            Step::Expect(open_and_get_request(9)),
+            Step::Send(join(&[response(0, &gds_error()), response(0, &error_of(335544344))])),
             Step::Expect(free_request(1)),
             Step::Expect(free_request(2)),
         ]);

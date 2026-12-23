@@ -192,6 +192,11 @@ impl Statement<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_connection(&self) -> &Connection {
+        self.conn
+    }
+
     fn trans(&self) -> Result<i32, Error> {
         match self.explicit_trans {
             Some(handle) => Ok(handle),
@@ -199,22 +204,17 @@ impl Statement<'_> {
         }
     }
 
-    /// Resolve as referencias de BLOB (uma leitura por celula) dentro da transacao `trans`.
-    fn resolve_blobs(&self, rows: &mut VecDeque<Vec<CellValue>>, trans: i32) -> Result<(), Error> {
-        for row in rows.iter_mut() {
-            for cell in row.iter_mut() {
-                match cell {
-                    CellValue::BlobBinary(blob_id) => {
-                        // Falha de leitura do BLOB e erro do chamador: nunca vira valor vazio.
-                        let blob = self.conn._get_blob_segments(blob_id, trans)?;
-                        *cell = CellValue::BlobBinary(blob);
-                    }
-                    CellValue::BlobText(blob_id) => {
-                        let blob = self.conn._get_blob_segments(blob_id, trans)?;
-                        *cell = CellValue::BlobText(blob);
-                    }
-                    _ => {}
-                }
+    /// Le os BLOBs que nao vieram junto da linha (um por celula) dentro da transacao `trans`.
+    fn resolve_blobs(
+        &self,
+        rows: &mut VecDeque<Vec<CellValue>>,
+        pending: &[(usize, usize)],
+        trans: i32,
+    ) -> Result<(), Error> {
+        for &(row, column) in pending {
+            if let CellValue::BlobBinary(cell) | CellValue::BlobText(cell) = &mut rows[row][column] {
+                // Falha de leitura do BLOB e erro do chamador: nunca vira valor vazio.
+                *cell = self.conn._get_blob_segments(cell, trans)?;
             }
         }
         Ok(())
@@ -233,6 +233,7 @@ impl Statement<'_> {
     fn query_inner<P: Params>(&mut self, params: P) -> Result<Rows, Error> {
         params.__bind_in(self)?;
         let mut rows: VecDeque<Vec<CellValue>> = VecDeque::new();
+        let mut pending = Vec::new();
         let trans = self.trans()?;
         // Sem autocommit na transacao padrao, TODA execucao (SELECT incluido) e trabalho pendente
         // ate o commit explicito: no Firebird 5 um DML com RETURNING de varias linhas chega como
@@ -253,21 +254,18 @@ impl Statement<'_> {
                 self.rows_per_fetch,
             )?;
             let cursor = OpenCursor { conn: self.conn, stmt_handle: self.stmt_handle };
-            let (first_batch, more_data) = self.conn._read_rows(&self.xsqlda)?;
-            rows.extend(first_batch);
-
-            // Fetch remaining rows if more data available
-            if more_data {
-                loop {
-                    let (batch, more) = self.conn._fetch(self.stmt_handle, self.rows_per_fetch, &self.xsqlda)?;
-                    rows.extend(batch);
-                    if !more {
-                        break;
-                    }
+            let mut batch = self.conn._read_rows(trans, &self.xsqlda)?;
+            loop {
+                let before = rows.len();
+                pending.extend(batch.pending.iter().map(|(row, column)| (before + row, *column)));
+                rows.extend(batch.rows);
+                if !batch.more {
+                    break;
                 }
+                batch = self.conn._fetch(trans, self.stmt_handle, self.rows_per_fetch, &self.xsqlda)?;
             }
 
-            self.resolve_blobs(&mut rows, trans)?;
+            self.resolve_blobs(&mut rows, &pending, trans)?;
             self.last_affected = Some(rows.len());
             // Autocommit na transacao padrao: fim da leitura encerra a transacao.
             if should_autocommit(self.autocommit, self.explicit_trans) {
@@ -278,17 +276,15 @@ impl Statement<'_> {
         } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
             // EXECUTE PROCEDURE com saida e DML ... RETURNING: uma linha so, por op_execute2.
             self.describe_output()?;
-            let row = self.conn._execute_singleton(
+            let answer = self.conn._execute_singleton(
                 trans,
                 self.stmt_handle,
                 self.params.as_slice(),
                 &self.blr,
                 &self.xsqlda,
             )?;
-            if !row.is_empty() {
-                rows.push_back(row);
-            }
-            self.resolve_blobs(&mut rows, trans)?;
+            rows.extend(answer.rows);
+            self.resolve_blobs(&mut rows, &answer.pending, trans)?;
             self.last_affected = Some(rows.len());
             if should_autocommit(self.autocommit, self.explicit_trans) {
                 self.conn.finish_autocommit()?;
