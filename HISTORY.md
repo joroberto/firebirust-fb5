@@ -15,10 +15,39 @@
 - `affected_rows` after a failed execution is `None` (it kept the count of the previous one).
 - A statement prepared with `prepare_no_autocommit` and dropped without being executed no longer leaves the transaction
   open.
-
 - With a server that lists a cipher without its nonce (protocols 13 to 15 on Firebird 4+), the next cipher in the list
   is used; the connection used to go on unencrypted.
 
+### Fixes in the values
+- INT128 with decimals reads the 16 bytes (it read 8); DECFLOAT(16) and DECFLOAT(34) use the byte order of the server and
+  the complete coefficient. What does not fit in `Decimal` is an error, never cut.
+- Conversions to `i16`, `i32` and `i64` are checked; `i128` is accepted.
+- DATE, TIME and TIMESTAMP out of range, an unknown time zone or a local time that does not exist are errors, not a panic.
+- `TIMESTAMP WITH TIME ZONE` as a parameter carries the time and the name of the zone; it was sent empty.
+- A text parameter over 65,535 bytes is refused before anything is sent.
+- A BLOB that fails to be read is an error; it came back empty.
+
+### Fixes in transactions and results
+- `rowcount` is the number of rows inserted, updated or deleted; it was always 0. New `affected_rows`, which tells "none"
+  from "the server did not say".
+- `SELECT ... FOR UPDATE` opens a cursor and returns its rows. EXECUTE PROCEDURE with output columns and `RETURNING` too.
+- Nothing inside an explicit transaction commits by itself.
+- The default transaction is READ COMMITTED and starts with the first command; connecting used to open a SNAPSHOT that
+  stayed there while the connection was idle.
+- New `Connection::hold_snapshot`: every query sees the same instant, read-only, until `commit` or `rollback`.
+- The read-only isolation levels really are read-only.
+
+### Fixes in the connection and in the pool
+- New options `connect_timeout` and `socket_timeout`, in seconds.
+- Handshake, authentication, error codes the driver does not know and malformed data are errors, not a panic. Lengths that
+  come from the network have a limit before any memory is reserved.
+- After a network failure the connection refuses new commands and `is_broken()` is true.
+- Warnings and operating system errors in the answer of the server no longer put the reading out of step.
+- `ConnectionPool` never goes over `max_size`; a failed opening and `take` give the place back; a broken, invalidated or
+  expired connection does not return to the pool. `Connection` can be sent to another thread.
+- A URL without a host or with an invalid `page_size` is an error, and an empty password is accepted; both were a panic.
+
+### New
 - New `Statement::query_each`: rows one at a time, with the memory of a single batch.
 - New `Statement::execute_many`: many rows in one call, through the native batch of Firebird 4+.
 - `&[Param]` is accepted as the list of parameters, with any number of columns.

@@ -386,10 +386,10 @@ fn test_srp_many_random_rounds() {
 }
 
 /// Item 19 (SRP-PAD): o scramble e SHA1(A || B) com os valores em bytes MINIMOS (sem zeros a
-/// esquerda), como o Firebird (`getBytes`) e o driver Go (`pad` corta os zeros: srp.go:45-72).
+/// esquerda), como o Firebird (`getBytes`).
 /// Completar ate 128 bytes quebraria a autenticacao quando A ou B tem menos de 128 bytes.
 #[test]
-fn test_scramble_uses_minimal_bytes_like_firebird_and_go() {
+fn test_scramble_uses_minimal_bytes_like_firebird() {
     let a = BigInt::from(5u32);
     let b = BigInt::from(0x0102u32);
     assert_eq!(pad(&a), vec![5u8]);

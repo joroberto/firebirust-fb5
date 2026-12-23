@@ -145,7 +145,7 @@ pub fn decimal_from_scaled(value: i128, sqlscale: i32) -> Result<Decimal, ValueE
 
 fn decimal128_to_sign_digits_exponent(b: &[u8]) -> Result<(bool, u128, i32), ValueError> {
     // https://en.wikipedia.org/wiki/Decimal128_floating-point_format
-    // O Firebird manda os 16 bytes em BIG-ENDIAN (confirmado no servidor: driver Go, p5).
+    // O Firebird manda os 16 bytes em BIG-ENDIAN (confirmado no servidor).
     let b: [u8; 16] = b
         .try_into()
         .map_err(|_| ValueError::new("DECFLOAT(34) deve ter 16 bytes"))?;
@@ -236,8 +236,8 @@ pub fn decimal128_to_decimal(b: &[u8]) -> Result<Decimal, ValueError> {
 mod tests {
     use super::*;
 
-    /// decimal128 big-endian com coeficiente de um digito (0-9) e expoente `exp` (mesma forma do
-    /// repro do driver Go, medido no servidor): sinal | combinacao | 110 bits DPD.
+    /// decimal128 big-endian com coeficiente de um digito (0-9) e expoente `exp` (forma medida no
+    /// servidor): sinal | combinacao | 110 bits DPD.
     fn decimal128_de(negative: bool, digit: u8, exp: i32) -> [u8; 16] {
         let biased = (exp + 6176) as u32; // 14 bits
         let cf = ((biased >> 12) << 15) | (biased & 0xfff);

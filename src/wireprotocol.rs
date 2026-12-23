@@ -351,7 +351,7 @@ fn parse_records(buf: &[u8]) -> Option<RecordCounts> {
 }
 
 /// Campo da chave publica B do servidor: `[u16 tamanho][hexa]`. O tamanho anunciado tem de bater
-/// com o que veio (como no driver Go, `srpServerPublicKey`), caber no grupo (<= 256 digitos),
+/// com o que veio, caber no grupo (<= 256 digitos),
 /// ser so digitos hexadecimais (sem sinal) e 0 < B < N.
 fn parse_server_public(field: &[u8]) -> Option<BigInt> {
     let head = field.get(..2)?;
@@ -3449,7 +3449,7 @@ pub(crate) mod fluxo_de_fio {
     }
 
     #[test]
-    fn server_public_key_field_is_validated_like_the_go_driver() {
+    fn server_public_key_field_is_validated() {
         let field = |announced: u16, digits: &[u8]| {
             let mut v = announced.to_le_bytes().to_vec();
             v.extend_from_slice(digits);
