@@ -54,6 +54,15 @@ let mut conn = Connection::connect(
 ).unwrap();
 ```
 
+#### Rows per request: `fetch_size`
+
+`?fetch_size=N` (1 to 1000, default 400) sets how many rows are asked for in each round trip. `1000` roughly halves the
+time of large queries over a network; small queries do not change. Values outside the range are refused when connecting.
+
+After answering, the server reads one more batch of the same size on its own. So a larger value makes `GEN_ID` in a
+SELECT list, selectable procedures and the like run further ahead of the rows you have received. If the SQL contains
+the word `LOCK` the driver never asks for more than 400.
+
 ### Execute SQL
 
 ```rust

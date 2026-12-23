@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 
 use super::error::UrlError;
+use super::wireprotocol::DEFAULT_FETCH_SIZE;
 use percent_encoding::percent_decode;
 use url::Url;
 
@@ -91,6 +92,12 @@ impl ConnParams {
         options
             .entry(String::from("compress"))
             .or_insert("false".to_string());
+        let fetch_size = options
+            .entry(String::from("fetch_size"))
+            .or_insert(DEFAULT_FETCH_SIZE.to_string());
+        if !fetch_size.parse::<u32>().is_ok_and(|n| (1..=1000).contains(&n)) {
+            return Err(UrlError::InvalidValue("fetch_size".to_string(), fetch_size.clone()));
+        }
         // page_size so vale como u32: erro de URL aqui, nao panic na hora de criar o banco.
         if let Some(v) = options.get("page_size") {
             if v.parse::<u32>().is_err() {
@@ -155,4 +162,19 @@ fn url_without_host_empty_password_or_bad_page_size_never_panics() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn fetch_size_goes_from_1_to_1000_and_defaults_to_400() {
+    let fetch_size = |value: &str| {
+        ConnParams::from_url(&format!("firebird://u:p@localhost/db?fetch_size={value}")).map(|(_, o)| o["fetch_size"].clone())
+    };
+    for good in ["1", "400", "1000"] {
+        assert_eq!(fetch_size(good).unwrap(), good);
+    }
+    for bad in ["0", "1001", "-1", "", "muitas"] {
+        assert!(matches!(fetch_size(bad), Err(UrlError::InvalidValue(name, _)) if name == "fetch_size"), "{bad}");
+    }
+    let (_, options) = ConnParams::from_url("firebird://u:p@localhost/db").unwrap();
+    assert_eq!(options["fetch_size"], "400");
 }

@@ -57,6 +57,9 @@ pub struct WireChannel {
     write_trans: Option<Box<dyn CryptTranslator>>,
     compressor: Option<WireCompressor>,
     compressed: bool,
+    /// Quantos envios ao socket ja houve (os testes conferem o que vai junto).
+    #[cfg(test)]
+    pub(crate) sends: usize,
 }
 
 impl WireChannel {
@@ -108,6 +111,8 @@ impl WireChannel {
             write_trans: None,
             compressor: None,
             compressed: false,
+            #[cfg(test)]
+            sends: 0,
         })
     }
 
@@ -347,6 +352,10 @@ impl WireChannel {
     }
 
     fn flush_raw(&mut self) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            self.sends += 1;
+        }
         let sent = (&self.stream).write_all(&self.out_buf);
         self.out_buf.clear();
         self.out_buf.shrink_to(READ_BUFFER_KEEP);

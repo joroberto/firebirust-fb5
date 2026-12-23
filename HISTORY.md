@@ -1,5 +1,18 @@
 # History - firebirust-fb5
 
+## v0.7.0 - in progress
+
+### Fixes
+- Wire compression is turned on only after the whole accept frame, which the server sends uncompressed.
+- The cursor is always closed when reading rows or a BLOB fails; the statement can be executed again.
+- The pool discards a connection whose rollback was refused when it is returned.
+
+### Performance (same results, same API)
+- Values are decoded straight from the receive buffer: a 72,000-row query went from 906 to 125 ms of CPU.
+- allocate + prepare, execute + row count and close cursor + commit each travel in one packet.
+- The column descriptor is sent only with the first request of each execution.
+- New option `fetch_size` (1 to 1000, default 400).
+
 ## v0.6.0 - 2026-01
 
 Fork from [nakagami/firebirust](https://github.com/nakagami/firebirust) with Firebird 4/5 support.

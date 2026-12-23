@@ -57,7 +57,7 @@ impl FakeServer {
     }
 
     pub(crate) fn wire(&self) -> WireProtocol {
-        let (params, options) = self.target();
+        let (params, options) = self.target("");
         WireProtocol::new(&params, &options).unwrap()
     }
 
@@ -67,17 +67,22 @@ impl FakeServer {
 
     /// Conexao "ja aberta" no protocolo 17 com respostas adiadas (lazy), como no Firebird 5.
     pub(crate) fn connection(&self) -> Connection {
-        let mut wire = self.wire();
+        self.connection_with("")
+    }
+
+    /// Como `connection`, com mais opcoes na URL (`"&fetch_size=1000"`).
+    pub(crate) fn connection_with(&self, extra: &str) -> Connection {
+        let (params, options) = self.target(extra);
+        let mut wire = WireProtocol::new(&params, &options).unwrap();
         wire.protocol_version = 17;
         wire.accept_type = PTYPE_LAZY_SEND;
         wire.db_handle = 0;
-        let (params, options) = self.target();
         Connection::for_test(wire, params, options)
     }
 
-    fn target(&self) -> (ConnParams, HashMap<String, String>) {
+    fn target(&self, extra: &str) -> (ConnParams, HashMap<String, String>) {
         let port = self.port;
-        ConnParams::from_url(&format!("firebird://u:p@127.0.0.1:{port}/db?socket_timeout=3")).unwrap()
+        ConnParams::from_url(&format!("firebird://u:p@127.0.0.1:{port}/db?socket_timeout=3{extra}")).unwrap()
     }
 }
 

@@ -635,4 +635,19 @@ mod tests_behavior {
         assert_eq!(again.test_default_handle(), -1);
         assert_eq!(again.test_next_response_handle(), 9, "rollback nao foi enviado ao devolver");
     }
+
+    /// Rollback recusado pelo servidor: a transacao antiga continua aberta nessa conexao, que nao
+    /// pode ir para o proximo.
+    #[test]
+    fn a_connection_whose_rollback_was_refused_does_not_return_to_the_pool() {
+        use crate::wireprotocol::fluxo_de_fio::{gds_error, response};
+        let connector: Connector = Arc::new(|_| Ok(connection(response(0, &gds_error()))));
+        let pool = ConnectionPool::with_connector("x", PoolOptions::new().max_size(1), connector).unwrap();
+        let guard = pool.get().unwrap();
+        guard.test_set_default(11);
+        drop(guard);
+        assert_eq!(pool.available_count(), 0);
+        assert_eq!(pool.in_use_count(), 0, "a vaga e devolvida");
+        assert_eq!(pool.get().unwrap().test_default_handle(), -1);
+    }
 }

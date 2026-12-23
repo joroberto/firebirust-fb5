@@ -42,6 +42,9 @@ const BLOB_SEGMENT_SIZE: usize = 32000;
 /// Buffer de saida que cresceu alem disto por causa de um valor grande devolve a memoria.
 const WRITE_BUFFER_KEEP: usize = 256 * 1024;
 
+/// Linhas por pedido quando a URL nao diz outra coisa.
+pub(crate) const DEFAULT_FETCH_SIZE: u32 = 400;
+
 macro_rules! debug_print {
     //    ($( $args:expr ),*) => { println!( $( $args ),* ); }
     ($( $args:expr ),*) => {};
@@ -67,6 +70,8 @@ fn info_sql_select_describe_vars() -> [u8; 13] {
 
 pub struct WireProtocol {
     write_buf: Vec<u8>,
+    /// Linhas por pedido (`?fetch_size=`).
+    pub(crate) fetch_size: u32,
 
     channel: WireChannel,
     host: String,
@@ -376,6 +381,11 @@ impl WireProtocol {
             accept_plugin_name: "".to_string(),
             auth_data: None,
             timezone: option_params["timezone"].to_string(),
+            // Ja validado em `ConnParams::from_url`.
+            fetch_size: option_params
+                .get("fetch_size")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_FETCH_SIZE),
         })
     }
 
@@ -774,8 +784,9 @@ impl WireProtocol {
             stmt_type,
             ISC_INFO_SQL_STMT_INSERT | ISC_INFO_SQL_STMT_UPDATE | ISC_INFO_SQL_STMT_DELETE
         );
-        self.op_execute(stmt_handle, trans_handle, params)?;
+        self.pack_execute(stmt_handle, trans_handle, params)?;
         if !counts {
+            self.send_packets()?;
             self.op_response()?;
             // DDL e afins nao alteram linhas: zero e a resposta certa, nao um palpite.
             return Ok(Some(0));
@@ -1224,13 +1235,16 @@ impl WireProtocol {
         tpb
     }
 
-    pub fn op_commit(&mut self, trans_handle: i32) -> Result<(), Error> {
+    /// Monta o pedido sem enviar: sai junto com o proximo.
+    pub(crate) fn pack_commit(&mut self, trans_handle: i32) {
         debug_print!("op_commit()");
         self.pack_u32(OP_COMMIT);
         self.pack_u32(trans_handle as u32);
-        self.send_packets()?;
+    }
 
-        Ok(())
+    pub fn op_commit(&mut self, trans_handle: i32) -> Result<(), Error> {
+        self.pack_commit(trans_handle);
+        self.send_packets()
     }
 
     pub fn op_commit_retaining(&mut self, trans_handle: i32) -> Result<(), Error> {
@@ -1260,13 +1274,16 @@ impl WireProtocol {
         Ok(())
     }
 
-    pub fn op_allocate_statement(&mut self) -> Result<(), Error> {
+    /// Monta o pedido sem enviar: sai junto com o proximo.
+    pub(crate) fn pack_allocate_statement(&mut self) {
         debug_print!("op_allocate_statement()");
         self.pack_u32(OP_ALLOCATE_STATEMENT);
         self.pack_u32(self.db_handle as u32);
-        self.send_packets()?;
+    }
 
-        Ok(())
+    pub fn op_allocate_statement(&mut self) -> Result<(), Error> {
+        self.pack_allocate_statement();
+        self.send_packets()
     }
 
     pub fn op_info_transaction(&mut self, trans_handle: i32, b: &[u8]) -> Result<(), Error> {
@@ -1293,13 +1310,38 @@ impl WireProtocol {
         Ok(())
     }
 
-    pub fn op_free_statement(&mut self, stmt_handle: i32, mode: i32) -> Result<(), Error> {
+    /// Monta o pedido sem enviar: sai junto com o proximo.
+    pub(crate) fn pack_free_statement(&mut self, stmt_handle: i32, mode: i32) {
         debug_print!("op_free_statement()");
         self.pack_u32(OP_FREE_STATEMENT);
         self.pack_u32(stmt_handle as u32);
         self.pack_u32(mode as u32);
-        self.send_packets()?;
+    }
 
+    pub fn op_free_statement(&mut self, stmt_handle: i32, mode: i32) -> Result<(), Error> {
+        self.pack_free_statement(stmt_handle, mode);
+        self.send_packets()
+    }
+
+    /// Monta o pedido sem enviar: sai junto com o proximo.
+    pub(crate) fn pack_prepare_statement(
+        &mut self,
+        stmt_handle: i32,
+        trans_handle: i32,
+        query: &str,
+    ) -> Result<(), Error> {
+        debug_print!("op_prepare_statement():{}", query);
+        let mut bs: Vec<u8> = Vec::new();
+        bs.push(ISC_INFO_SQL_STMT_TYPE);
+        bs.extend_from_slice(&info_sql_select_describe_vars());
+
+        self.pack_u32(OP_PREPARE_STATEMENT);
+        self.pack_u32(trans_handle as u32);
+        self.pack_u32(stmt_handle as u32);
+        self.pack_u32(3); // dialect = 3
+        self.pack_str(query);
+        self.pack_bytes(&bs);
+        self.pack_u32(BUFFER_LEN);
         Ok(())
     }
 
@@ -1309,36 +1351,27 @@ impl WireProtocol {
         trans_handle: i32,
         query: &str,
     ) -> Result<(), Error> {
-        debug_print!("op_prepare_statement():{}", query);
-        let mut bs: Vec<u8> = Vec::new();
-        bs.push(ISC_INFO_SQL_STMT_TYPE);
-        bs.write(&info_sql_select_describe_vars())?;
-
-        self.pack_u32(OP_PREPARE_STATEMENT);
-        self.pack_u32(trans_handle as u32);
-        self.pack_u32(stmt_handle as u32);
-        self.pack_u32(3); // dialect = 3
-        self.pack_str(query);
-        self.pack_bytes(&bs);
-        self.pack_u32(BUFFER_LEN);
-        self.send_packets()?;
-
-        Ok(())
+        self.pack_prepare_statement(stmt_handle, trans_handle, query)?;
+        self.send_packets()
     }
 
-    pub fn op_info_sql(&mut self, stmt_handle: i32, vars: &[u8]) -> Result<(), Error> {
+    /// Monta o pedido sem enviar: sai junto com o proximo.
+    pub(crate) fn pack_info_sql(&mut self, stmt_handle: i32, vars: &[u8]) {
         debug_print!("op_info_sql()");
         self.pack_u32(OP_INFO_SQL);
         self.pack_u32(stmt_handle as u32);
         self.pack_u32(0);
         self.pack_bytes(&vars);
         self.pack_u32(BUFFER_LEN);
-        self.send_packets()?;
-
-        Ok(())
     }
 
-    pub fn op_execute(
+    pub fn op_info_sql(&mut self, stmt_handle: i32, vars: &[u8]) -> Result<(), Error> {
+        self.pack_info_sql(stmt_handle, vars);
+        self.send_packets()
+    }
+
+    /// Monta o pedido sem enviar: sai junto com o proximo.
+    pub(crate) fn pack_execute(
         &mut self,
         stmt_handle: i32,
         trans_handle: i32,
@@ -1369,9 +1402,17 @@ impl WireProtocol {
             // statement timeout
             self.append_bytes(&vec![0; 4]);
         }
-
-        self.send_packets()?;
         Ok(())
+    }
+
+    pub fn op_execute(
+        &mut self,
+        stmt_handle: i32,
+        trans_handle: i32,
+        params: &[(Vec<u8>, Vec<u8>, bool)],
+    ) -> Result<(), Error> {
+        self.pack_execute(stmt_handle, trans_handle, params)?;
+        self.send_packets()
     }
 
     pub fn op_execute2(
@@ -1427,15 +1468,18 @@ impl WireProtocol {
         Ok(())
     }
 
-    pub fn op_fetch(&mut self, stmt_handle: i32, blr: &Vec<u8>) -> Result<(), Error> {
-        debug_print!("op_fetch() blr={:?}", &hex::encode(blr));
+    /// Pedido de `rows` linhas. `blr` vazio = o descritor do pedido anterior desta execucao.
+    fn pack_fetch(&mut self, stmt_handle: i32, blr: &[u8], rows: u32) {
         self.pack_u32(OP_FETCH);
         self.pack_u32(stmt_handle as u32);
         self.pack_bytes(blr);
         self.pack_u32(0);
-        self.pack_u32(400);
-        self.send_packets()?;
-        Ok(())
+        self.pack_u32(rows);
+    }
+
+    pub fn op_fetch(&mut self, stmt_handle: i32, blr: &[u8], rows: u32) -> Result<(), Error> {
+        self.pack_fetch(stmt_handle, blr, rows);
+        self.send_packets()
     }
 
     pub fn op_fetch_response(
@@ -1511,10 +1555,11 @@ impl WireProtocol {
         stmt_handle: i32,
         trans_handle: i32,
         params: &[(Vec<u8>, Vec<u8>, bool)],
-        blr: &Vec<u8>,
+        blr: &[u8],
+        rows: u32,
     ) -> Result<(), Error> {
-        self.op_execute(stmt_handle, trans_handle, params)?;
-        self.op_fetch(stmt_handle, blr)?;
+        self.pack_execute(stmt_handle, trans_handle, params)?;
+        self.op_fetch(stmt_handle, blr, rows)?;
         if let Err(e) = self.op_response() {
             if !self.channel.is_failed() && matches!(e, Error::FirebirdError(_)) {
                 self.begin_cleanup();
@@ -1755,6 +1800,11 @@ impl WireProtocol {
             )));
         }
         self.parse_op_response()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sends(&self) -> usize {
+        self.channel.sends
     }
 
     /// Inutiliza o canal (quem detecta uma falha que o fio nao viu, ou testes).
@@ -2210,7 +2260,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(response(9, &[]));
         let mut wp = wire(bytes, 3);
         wp.lazy_response_count = 1;
-        wp.execute_and_request_rows(1, 1, &[], &vec![]).unwrap();
+        wp.execute_and_request_rows(1, 1, &[], &[], 400).unwrap();
         let (rows, more) = wp.op_fetch_response(&[]).unwrap();
         assert!(rows.is_empty() && !more);
         assert!(!wp.channel_failed());
@@ -2358,7 +2408,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(response(0, &gds_error()));
         bytes.extend(response(9, &[]));
         let mut wp = wire(bytes, 3);
-        let result = wp.execute_and_request_rows(1, 1, &[], &vec![]);
+        let result = wp.execute_and_request_rows(1, 1, &[], &[], 400);
         assert!(matches!(result, Err(Error::FirebirdError(_))));
         assert_eq!(wp.op_response().unwrap().0, 9, "resposta orfa do fetch ficou no fio");
         assert!(!wp.channel_failed());
@@ -2369,7 +2419,7 @@ pub(crate) mod fluxo_de_fio {
         // So o erro do execute; a resposta do fetch nao chega: prazo curto e canal inutilizado.
         let mut wp = wire(response(0, &gds_error()), 30);
         let started = Instant::now();
-        assert!(wp.execute_and_request_rows(1, 1, &[], &vec![]).is_err());
+        assert!(wp.execute_and_request_rows(1, 1, &[], &[], 400).is_err());
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         assert!(wp.channel_failed());
     }

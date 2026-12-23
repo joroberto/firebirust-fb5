@@ -31,7 +31,7 @@ use super::*;
 
 use std::collections::VecDeque;
 
-const DSQL_CLOSE: i32 = 1;
+pub(crate) const DSQL_CLOSE: i32 = 1;
 const DSQL_DROP: i32 = 2;
 
 /// Column metadata information (DB-API 2.0 style description)
@@ -111,6 +111,19 @@ struct OpenCursor<'conn> {
     stmt_handle: i32,
 }
 
+impl OpenCursor<'_> {
+    /// Fim normal com autocommit: fecha e confirma num envio so quando da.
+    fn close_and_commit(self) -> Result<(), Error> {
+        // Dai em diante o fechamento ja foi (ou o canal acabou): o `Drop` nao repete.
+        let cursor = std::mem::ManuallyDrop::new(self);
+        if cursor.conn.close_cursor_and_commit(cursor.stmt_handle)? {
+            return Ok(());
+        }
+        cursor.conn._free_statement(cursor.stmt_handle, DSQL_CLOSE);
+        cursor.conn.finish_autocommit()
+    }
+}
+
 impl Drop for OpenCursor<'_> {
     fn drop(&mut self) {
         self.conn._free_statement(self.stmt_handle, DSQL_CLOSE);
@@ -128,6 +141,8 @@ pub struct Statement<'conn> {
     params: Vec<(Vec<u8>, Vec<u8>, bool)>,
     /// Descritor (BLR) das colunas de saida, montado na primeira execucao que le linhas.
     blr: Vec<u8>,
+    /// Linhas pedidas ao servidor de cada vez.
+    rows_per_fetch: u32,
     /// Linhas afetadas/lidas pela ultima execucao; `None` = o servidor nao informou.
     last_affected: Option<usize>,
 }
@@ -140,6 +155,7 @@ impl Statement<'_> {
         stmt_type: u32,
         xsqlda: Vec<XSQLVar>,
         autocommit: bool,
+        rows_per_fetch: u32,
     ) -> Statement<'_> {
         Statement {
             conn,
@@ -150,6 +166,7 @@ impl Statement<'_> {
             autocommit,
             params: Vec::new(),
             blr: Vec::new(),
+            rows_per_fetch,
             last_affected: Some(0),
         }
     }
@@ -233,6 +250,7 @@ impl Statement<'_> {
                 self.stmt_handle,
                 self.params.as_slice(),
                 &self.blr,
+                self.rows_per_fetch,
             )?;
             let cursor = OpenCursor { conn: self.conn, stmt_handle: self.stmt_handle };
             let (first_batch, more_data) = self.conn._read_rows(&self.xsqlda)?;
@@ -241,7 +259,7 @@ impl Statement<'_> {
             // Fetch remaining rows if more data available
             if more_data {
                 loop {
-                    let (batch, more) = self.conn._fetch(self.stmt_handle, &self.blr, &self.xsqlda)?;
+                    let (batch, more) = self.conn._fetch(self.stmt_handle, self.rows_per_fetch, &self.xsqlda)?;
                     rows.extend(batch);
                     if !more {
                         break;
@@ -250,11 +268,12 @@ impl Statement<'_> {
             }
 
             self.resolve_blobs(&mut rows, trans)?;
-            drop(cursor);
             self.last_affected = Some(rows.len());
             // Autocommit na transacao padrao: fim da leitura encerra a transacao.
             if should_autocommit(self.autocommit, self.explicit_trans) {
-                self.conn.finish_autocommit()?;
+                cursor.close_and_commit()?;
+            } else {
+                drop(cursor);
             }
         } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
             // EXECUTE PROCEDURE com saida e DML ... RETURNING: uma linha so, por op_execute2.

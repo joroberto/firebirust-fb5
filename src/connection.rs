@@ -29,7 +29,7 @@ use super::cellvalue::CellValue;
 use super::conn_params::ConnParams;
 use super::error::Error;
 use super::params::Params;
-use super::statement::Statement;
+use super::statement::{DSQL_CLOSE, Statement};
 use super::transaction::*;
 use super::wireprotocol::*;
 use super::xsqlvar::XSQLVar;
@@ -198,7 +198,11 @@ impl Connection {
         }
         self.held.set(false);
         self.dirty.set(false);
-        let _ = self.end_default(false);
+        // Rollback recusado: a transacao antiga segue aberta aqui. A conexao e descartada; soltar
+        // o canal faz o servidor desfazer.
+        if self.end_default(false).is_err() {
+            self.wp.borrow_mut().mark_channel_failed();
+        }
     }
 
     #[cfg(test)]
@@ -298,11 +302,24 @@ impl Connection {
                 return Err(e);
             }
         };
+        let rows = self.rows_per_fetch(query);
         // Dentro de transacao explicita nunca confirma sozinho; na padrao, autocommit.
-        let mut stmt = Statement::new(self, trans, stmt_handle, stmt_type, xsqlda, trans.is_none());
+        let mut stmt = Statement::new(self, trans, stmt_handle, stmt_type, xsqlda, trans.is_none(), rows);
         stmt.execute(params)?;
 
         Ok(())
+    }
+
+    /// Linhas por pedido. O servidor le por conta propria mais um lote do mesmo tamanho depois de
+    /// responder; com trava no SQL (`WITH LOCK`) um pedido maior travaria mais registros adiante,
+    /// entao nesse caso nunca passa do padrao.
+    fn rows_per_fetch(&self, query: &str) -> u32 {
+        let size = self.wp.borrow().fetch_size;
+        if size > DEFAULT_FETCH_SIZE && query.to_ascii_uppercase().contains("LOCK") {
+            DEFAULT_FETCH_SIZE
+        } else {
+            size
+        }
     }
 
     /// Aloca e prepara o statement e le o describe (3o item da resposta; o 2o e o oid).
@@ -312,12 +329,12 @@ impl Connection {
         trans_handle: i32,
     ) -> Result<(i32, u32, Vec<XSQLVar>), Error> {
         let mut wp = self.wp.borrow_mut();
-        wp.op_allocate_statement()?;
-
         let mut stmt_handle = if (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
+            wp.pack_allocate_statement(); // sai junto com o prepare
             wp.lazy_response_count += 1;
             -1
         } else {
+            wp.op_allocate_statement()?;
             let (stmt_handle, _, _) = wp.op_response()?;
             stmt_handle
         };
@@ -411,6 +428,7 @@ impl Connection {
             stmt_type,
             xsqlda,
             autocommit,
+            self.rows_per_fetch(query),
         ))
     }
 
@@ -466,10 +484,11 @@ impl Connection {
         trans_handle: i32,
         stmt_handle: i32,
         params: &[(Vec<u8>, Vec<u8>, bool)],
-        blr: &Vec<u8>,
+        blr: &[u8],
+        rows: u32,
     ) -> Result<(), Error> {
         let mut wp = self.wp.borrow_mut();
-        wp.execute_and_request_rows(stmt_handle, trans_handle, params, blr)
+        wp.execute_and_request_rows(stmt_handle, trans_handle, params, blr, rows)
     }
 
     pub(crate) fn _read_rows(
@@ -492,11 +511,11 @@ impl Connection {
     pub(crate) fn _fetch(
         &self,
         stmt_handle: i32,
-        blr: &Vec<u8>,
+        rows: u32,
         xsqlda: &[XSQLVar],
     ) -> Result<(Vec<Vec<CellValue>>, bool), Error> {
         let mut wp = self.wp.borrow_mut();
-        wp.op_fetch(stmt_handle, &blr)?;
+        wp.op_fetch(stmt_handle, &[], rows)?;
         wp.op_fetch_response(xsqlda)
     }
 
@@ -507,6 +526,23 @@ impl Connection {
     ) -> Result<Vec<u8>, Error> {
         let mut wp = self.wp.borrow_mut();
         wp.get_blob_segments(blob_id, trans_handle)
+    }
+
+    /// Fecha o cursor no MESMO envio do commit que encerra a transacao padrao, quando esse commit
+    /// e certo (respostas adiadas, transacao aberta, sem trabalho pendente nem snapshot mantido).
+    /// `false` = nada foi feito; quem chama fecha o cursor na hora e segue o caminho normal.
+    pub(crate) fn close_cursor_and_commit(&self, stmt_handle: i32) -> Result<bool, Error> {
+        {
+            let mut wp = self.wp.borrow_mut();
+            let lazy = (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND;
+            if !lazy || wp.channel_failed() || self.trans_handle.get() < 0 || self.dirty.get() || self.held.get() {
+                return Ok(false);
+            }
+            wp.pack_free_statement(stmt_handle, DSQL_CLOSE);
+            wp.lazy_response_count += 1;
+        }
+        self.end_default(true)?;
+        Ok(true)
     }
 
     pub(crate) fn _free_statement(&self, stmt_handle: i32, drop_type: i32) -> () {
@@ -714,7 +750,159 @@ pub(crate) mod tests_tx {
         [OP_EXECUTE, STMT, trans as u32, 0, 0, 0, 0].iter().flat_map(|n| u32b(*n)).collect()
     }
     fn fetch_request(blr: &[u8]) -> Vec<u8> {
-        join(&[u32b(OP_FETCH), u32b(STMT), xdr(blr), u32b(0), u32b(400)])
+        fetch_rows_request(blr, 400)
+    }
+    fn fetch_rows_request(blr: &[u8], rows: u32) -> Vec<u8> {
+        join(&[u32b(OP_FETCH), u32b(STMT), xdr(blr), u32b(0), u32b(rows)])
+    }
+    fn begin_request() -> Vec<u8> {
+        let tpb = WireProtocol::tpb(&crate::transaction::TransactionOptions::default());
+        join(&[u32b(OP_TRANSACTION), u32b(0), xdr(&tpb)])
+    }
+    fn end_request(op: u32) -> Vec<u8> {
+        join(&[u32b(op), u32b(TRANS as u32)])
+    }
+    /// Transacao padrao aberta pelo prepare de um SELECT de uma coluna inteira.
+    fn autocommit_select_steps(sql: &str) -> Vec<Step> {
+        let describe = describe_one_column(ISC_INFO_SQL_STMT_SELECT, SQL_TYPE_LONG, 4);
+        vec![
+            Step::Expect(begin_request()),
+            Step::Send(response(TRANS as u32, &[])),
+            Step::Expect(join(&[allocate_request(), prepare_request(-1, TRANS, sql)])),
+            Step::Send(join(&[response(STMT, &[]), response_buf(0, &describe, &[])])),
+        ]
+    }
+    fn integers(stmt: &mut Statement<'_>) -> Result<Vec<i32>, Error> {
+        stmt.query_map((), |r| r.get(0))?.collect()
+    }
+    fn sends(conn: &Connection) -> usize {
+        conn.wp.borrow().sends()
+    }
+
+    /// Consulta curta com autocommit: allocate + prepare, execute + 1o pedido de linhas e fechar
+    /// o cursor + commit saem cada par num envio so, e a consulta espera o servidor 4 vezes.
+    #[test]
+    fn a_short_autocommit_query_uses_one_send_per_round_trip() {
+        let blr = one_column_blr(SQL_TYPE_LONG, 4);
+        let mut steps = autocommit_select_steps(SELECT);
+        steps.extend([
+            Step::Expect(join(&[execute_request(TRANS), fetch_request(&blr)])),
+            Step::Send(join(&[response(0, &[]), integer_row(7), row_header(100, 0)])),
+            Step::Expect(join(&[free_request(1), end_request(OP_COMMIT)])),
+            // O erro do fechamento e de limpeza: descartado, como sempre.
+            Step::Send(join(&[response(0, &gds_error()), response(0, &[])])),
+            Step::Expect(free_request(2)),
+        ]);
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection();
+        {
+            let mut stmt = conn.prepare(SELECT).unwrap();
+            assert_eq!(integers(&mut stmt).unwrap(), [7]);
+        }
+        assert_eq!(conn.test_default_handle(), -1);
+        assert_eq!(sends(&conn), 5, "begin, prepare, execute, commit e soltar o statement");
+        drop(conn);
+        server.verify();
+    }
+
+    /// Commit recusado depois de o fechamento ter ido junto: volta o erro do commit e a transacao
+    /// e desfeita.
+    #[test]
+    fn a_refused_commit_after_the_joint_close_is_returned_and_rolled_back() {
+        let blr = one_column_blr(SQL_TYPE_LONG, 4);
+        let mut steps = autocommit_select_steps(SELECT);
+        steps.extend([
+            Step::Expect(join(&[execute_request(TRANS), fetch_request(&blr)])),
+            Step::Send(join(&[response(0, &[]), row_header(100, 0)])),
+            Step::Expect(join(&[free_request(1), end_request(OP_COMMIT)])),
+            Step::Send(join(&[response(0, &[]), response(0, &gds_error())])),
+            Step::Expect(end_request(OP_ROLLBACK)),
+            Step::Send(response(0, &[])),
+            Step::Expect(free_request(2)),
+        ]);
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection();
+        {
+            let mut stmt = conn.prepare(SELECT).unwrap();
+            assert!(matches!(stmt.query(()), Err(Error::FirebirdError(_))));
+        }
+        assert_eq!(conn.test_default_handle(), -1);
+        drop(conn);
+        server.verify();
+    }
+
+    /// Trabalho pendente de outro statement, snapshot mantido e transacao explicita: o cursor e
+    /// fechado na hora, num envio proprio.
+    #[test]
+    fn the_cursor_close_waits_for_the_commit_only_when_the_commit_is_certain() {
+        let blr = one_column_blr(SQL_TYPE_LONG, 4);
+        for case in ["pendente", "snapshot", "explicita"] {
+            let describe = describe_one_column(ISC_INFO_SQL_STMT_SELECT, SQL_TYPE_LONG, 4);
+            let mut steps = Vec::from(prepare_steps(&describe));
+            steps.extend([
+                Step::Expect(join(&[execute_request(TRANS), fetch_request(&blr)])),
+                Step::Send(join(&[response(0, &[]), integer_row(7), row_header(100, 0)])),
+                Step::Expect(free_request(1)),
+            ]);
+            if case == "pendente" {
+                steps.push(Step::Expect(end_request(OP_COMMIT)));
+                steps.push(Step::Send(join(&[response(0, &[]), response(0, &[])])));
+            }
+            steps.push(Step::Expect(free_request(2)));
+            let server = FakeServer::new(steps);
+            let mut conn = server.connection();
+            if case != "explicita" {
+                conn.test_set_default(TRANS);
+                conn.dirty.set(case == "pendente");
+                conn.held.set(case == "snapshot");
+            }
+            {
+                let (trans, autocommit) = if case == "explicita" { (Some(TRANS), false) } else { (None, true) };
+                let mut stmt = conn._prepare(SELECT, trans, autocommit).unwrap();
+                assert_eq!(integers(&mut stmt).unwrap(), [7]);
+            }
+            // prepare, execute, fechar, [commit,] soltar
+            assert_eq!(sends(&conn), if case == "pendente" { 5 } else { 4 }, "{case}");
+            conn.test_set_default(-1);
+            drop(conn);
+            server.verify();
+        }
+    }
+
+    /// Tamanho do pedido de linhas pela URL; o descritor das colunas so vai no 1o pedido de cada
+    /// execucao; SQL com trava nunca passa de 400.
+    #[test]
+    fn the_fetch_size_option_and_the_descriptor_only_on_the_first_request() {
+        let blr = one_column_blr(SQL_TYPE_LONG, 4);
+        for (sql, rows) in [(SELECT, 1000), ("SELECT C FROM T WITH lock", 400)] {
+            let mut steps = autocommit_select_steps(sql);
+            for _ in 0..2 {
+                steps.extend([
+                    Step::Expect(join(&[execute_request(TRANS), fetch_rows_request(&blr, rows)])),
+                    Step::Send(join(&[response(0, &[]), integer_row(1), row_header(0, 0)])),
+                    Step::Expect(fetch_rows_request(&[], rows)),
+                    Step::Send(join(&[integer_row(2), row_header(0, 0)])),
+                    Step::Expect(fetch_rows_request(&[], rows)),
+                    Step::Send(row_header(100, 0)),
+                    Step::Expect(join(&[free_request(1), end_request(OP_COMMIT)])),
+                    Step::Send(join(&[response(0, &[]), response(0, &[])])),
+                    Step::Expect(begin_request()),
+                    Step::Send(response(TRANS as u32, &[])),
+                ]);
+            }
+            steps.truncate(steps.len() - 2);
+            steps.push(Step::Expect(free_request(2)));
+            let server = FakeServer::new(steps);
+            let mut conn = server.connection_with("&fetch_size=1000");
+            {
+                let mut stmt = conn.prepare(sql).unwrap();
+                for _ in 0..2 {
+                    assert_eq!(integers(&mut stmt).unwrap(), [1, 2]);
+                }
+            }
+            drop(conn);
+            server.verify();
+        }
     }
     fn free_request(mode: u32) -> Vec<u8> {
         join(&[u32b(OP_FREE_STATEMENT), u32b(STMT), u32b(mode)])
@@ -739,7 +927,7 @@ pub(crate) mod tests_tx {
         steps.extend([
             Step::Expect(join(&[execute_request(TRANS), fetch_request(&blr)])),
             Step::Send(join(&[response(0, &[]), integer_row(1), row_header(0, 0)])),
-            Step::Expect(fetch_request(&blr)),
+            Step::Expect(fetch_request(&[])),
             Step::Send(response(0, &gds_error())),
             Step::Expect(free_request(1)), // o cursor nao fica aberto no servidor
             Step::Expect(join(&[execute_request(TRANS), fetch_request(&blr)])),
