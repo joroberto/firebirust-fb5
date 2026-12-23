@@ -235,11 +235,12 @@ impl ConnectionPool {
     ///
     /// A PoolGuard that automatically returns the connection when dropped
     pub fn get(self: &Arc<Self>) -> Result<PoolGuard, Error> {
-        let timeout = Duration::from_secs(self.options.acquire_timeout);
-        let deadline = Instant::now() + timeout;
+        // `None`: tao longe que nunca vence.
+        let deadline = Instant::now().checked_add(Duration::from_secs(self.options.acquire_timeout));
 
         loop {
             // 1. Conexao existente: pega a primeira que ainda serve, ja contando como emprestada.
+            let mut useless = Vec::new(); // desligadas do servidor so depois de abrir a trava
             let candidate = {
                 let mut state = self.state.lock().unwrap();
                 if state.closed {
@@ -252,10 +253,11 @@ impl ConnectionPool {
                         found = Some(pooled);
                         break;
                     }
-                    // vencida/invalidada/quebrada: descartada
+                    useless.push(pooled); // vencida/invalidada/quebrada
                 }
                 found
             };
+            drop(useless);
             if let Some(mut pooled) = candidate {
                 if self.options.validate && !Self::ping(&mut pooled.conn) {
                     self.release_slot();
@@ -298,10 +300,10 @@ impl ConnectionPool {
             {
                 continue;
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
+            if remaining.is_zero() {
                 return Err(Error::PoolTimeout);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
             let _ = self.available_cond.wait_timeout(state, remaining).unwrap();
         }
     }
@@ -327,7 +329,7 @@ impl ConnectionPool {
     }
 
     /// Validacao ativa (`validate = true`): um SELECT trivial numa transacao so de leitura.
-    fn ping(conn: &mut Connection) -> bool {
+    pub(crate) fn ping(conn: &mut Connection) -> bool {
         use super::transaction::{IsolationLevel, TransactionOptions};
         if conn.is_broken() {
             return false;
@@ -556,6 +558,45 @@ mod tests_behavior {
         assert!(pool.total_count() <= 3);
     }
 
+    /// "Espere para sempre" costuma ser escrito como o maior numero: a conta do prazo estourava.
+    #[test]
+    fn the_largest_timeout_waits_instead_of_panicking() {
+        let (pool, _) = pool_with(PoolOptions::new().max_size(1).acquire_timeout(u64::MAX), 0);
+        let guard = pool.get().unwrap();
+        let waiting = std::thread::spawn({
+            let pool = pool.clone();
+            move || pool.get().is_ok()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiting.is_finished());
+        drop(guard);
+        assert!(waiting.join().unwrap());
+    }
+
+    /// Descartar conexoes velhas conversa com o servidor: nao pode ser com a trava do pool.
+    #[test]
+    fn discarding_old_connections_does_not_hold_up_the_others() {
+        let mute: Connector = Arc::new(|_| Ok(crate::connection::tests_tx::mute_connection()));
+        let pool = ConnectionPool::with_connector("x", PoolOptions::new(), mute).unwrap();
+        drop(pool.get().unwrap());
+        pool.invalidate();
+        let started = Instant::now();
+        let discarding = std::thread::spawn({
+            let pool = pool.clone();
+            move || drop(pool.get().unwrap())
+        });
+        let mut slowest = Duration::ZERO;
+        while !discarding.is_finished() {
+            let asked = Instant::now();
+            pool.available_count();
+            slowest = slowest.max(asked.elapsed());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        discarding.join().unwrap();
+        assert!(started.elapsed() > Duration::from_secs(1), "o descarte nem esperou o servidor");
+        assert!(slowest < Duration::from_millis(500), "{slowest:?}");
+    }
+
     #[test]
     fn take_returns_the_slot_and_a_failed_open_frees_its_reservation() {
         let (pool, opened) = pool_with(PoolOptions::new().max_size(1).acquire_timeout(1), 0);
@@ -578,7 +619,7 @@ mod tests_behavior {
         let (pool, opened) = pool_with(PoolOptions::new().max_size(2), 0);
         // quebrada durante o uso: nao volta ao pool
         let guard = pool.get().unwrap();
-        guard.test_break();
+        guard.mark_broken();
         drop(guard);
         assert_eq!(pool.available_count(), 0);
         assert_eq!(pool.in_use_count(), 0);
@@ -598,7 +639,7 @@ mod tests_behavior {
         let before = opened.load(Ordering::SeqCst);
         {
             let state = pool.state.lock().unwrap();
-            state.available[0].conn.test_break();
+            state.available[0].conn.mark_broken();
         }
         let again = pool.get().unwrap();
         assert_eq!(opened.load(Ordering::SeqCst), before + 1);

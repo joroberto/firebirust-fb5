@@ -26,6 +26,7 @@ pub mod cellvalue;
 mod compression;
 mod conn_params;
 mod connection;
+mod connection_async;
 mod crypt_translater;
 mod ddl_extractor;
 mod decfloat;
@@ -36,33 +37,33 @@ mod fake_server;
 mod param;
 mod params;
 pub mod pool;
+mod pool_async;
 mod row;
 mod srp;
 mod statement;
+mod timer;
 mod transaction;
 mod tz_map;
 mod utils;
 mod wirechannel;
 mod wireprotocol;
+mod worker;
 mod xsqlvar;
 
-mod connection_async;
-mod statement_async;
-mod transaction_async;
-mod wirechannel_async;
-mod wireprotocol_async;
 
 pub use crate::alerter::{EventAlerter, MAX_EVENTS};
 pub use crate::connection::Connection;
-pub use crate::connection_async::ConnectionAsync;
+pub use crate::connection_async::{ConnectionAsync, QueryMap, StatementAsync, TransactionAsync};
 pub use crate::error::{Error, ValueError};
 pub use crate::param::Param;
 pub use crate::param::ToSqlParam;
 pub use crate::pool::{ConnectionPool, PoolOptions, PoolGuard};
+pub use crate::pool_async::{ConnectionPoolAsync, PoolGuardAsync};
 pub use crate::row::Row;
 pub use crate::cellvalue::CellValue;
 pub use crate::statement::{BatchError, BatchPhase, BatchSummary, BatchTransaction, ColumnInfo, QueryEnd, Statement};
 pub use crate::transaction::{IsolationLevel, LockWait, TransactionOptions};
+pub use crate::worker::Pending;
 
 // Column type
 pub const SQL_TYPE_TEXT: u32 = 452;
@@ -409,9 +410,11 @@ macro_rules! params {
 }
 
 #[cfg(test)]
-mod test_async;
-#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_async;
+#[cfg(test)]
+mod tests_vivos_async;
 #[cfg(test)]
 mod tests_timezone;
 #[cfg(test)]

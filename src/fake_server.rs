@@ -30,6 +30,8 @@ pub(crate) enum Step {
     Pause(Duration),
     /// Derruba a conexao.
     Hangup,
+    /// O cliente fecha o socket sem mandar mais nada, nem o detach.
+    Closed,
 }
 
 pub(crate) struct FakeServer {
@@ -135,6 +137,16 @@ fn run(mut stream: TcpStream, steps: Vec<Step>) -> Result<(), String> {
             }
             Step::Pause(time) => thread::sleep(*time),
             Step::Hangup => return Ok(()),
+            Step::Closed => {
+                stream.set_read_timeout(Some(REQUEST_LIMIT)).unwrap();
+                let mut chunk = [0u8; 256];
+                return match stream.read(&mut chunk) {
+                    Ok(0) => Ok(()),
+                    Err(e) if e.kind() == ErrorKind::ConnectionReset => Ok(()),
+                    Ok(n) => Err(format!("passo {index}: ainda chegou {}", words(&chunk[..n]))),
+                    Err(e) => Err(format!("passo {index}: o cliente nao fechou: {e}")),
+                };
+            }
         }
     }
     // Fim do roteiro: so o detach da conexao que esta sendo solta pode chegar.

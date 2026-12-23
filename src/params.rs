@@ -20,8 +20,7 @@
 
 use super::error::Error;
 use super::param::{Param, ToSqlParam};
-use super::statement::Statement;
-use super::statement_async::StatementAsync;
+use super::statement::BoundParam;
 
 mod sealed {
     /// This trait exists just to ensure that the only impls of `trait Params`
@@ -31,98 +30,73 @@ mod sealed {
 use sealed::Sealed;
 
 pub trait Params: Sealed {
+    /// Confere e converte os valores para o formato do fio, na ordem.
     #[doc(hidden)]
-    fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<(), Error>;
-    #[doc(hidden)]
-    fn __bind_in_async(self, stmt: &mut StatementAsync<'_>) -> Result<(), Error>;
+    fn __bind(self) -> Result<Vec<BoundParam>, Error>;
+}
+
+fn bind<'a>(params: impl Iterator<Item = &'a dyn ToSqlParam>) -> Result<Vec<BoundParam>, Error> {
+    params
+        .map(|p| {
+            p.validate()?;
+            Ok(p.to_value_blr_isnull())
+        })
+        .collect()
 }
 
 impl Sealed for [&(dyn ToSqlParam + Send + Sync); 0] {}
 impl Params for [&(dyn ToSqlParam + Send + Sync); 0] {
-    #[inline]
-    fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<(), Error> {
-        stmt.bind_parameters(&[])
-    }
-    #[inline]
-    fn __bind_in_async(self, stmt: &mut StatementAsync<'_>) -> Result<(), Error> {
-        stmt.bind_parameters(&[])
+    fn __bind(self) -> Result<Vec<BoundParam>, Error> {
+        Ok(Vec::new())
     }
 }
 
 impl Sealed for &[&dyn ToSqlParam] {}
 impl Params for &[&dyn ToSqlParam] {
-    #[inline]
-    fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<(), Error> {
-        stmt.bind_parameters(self)
-    }
-    #[inline]
-    fn __bind_in_async(self, stmt: &mut StatementAsync<'_>) -> Result<(), Error> {
-        stmt.bind_parameters(self)
+    fn __bind(self) -> Result<Vec<BoundParam>, Error> {
+        bind(self.iter().copied())
     }
 }
 
-// Manual impls for the empty and singleton tuple, although the rest are covered
-// by macros.
 /// Lista de valores montada em tempo de execucao, com qualquer quantidade de colunas.
 impl Sealed for &[Param] {}
 impl Params for &[Param] {
-    fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<(), Error> {
-        let params: Vec<&dyn ToSqlParam> = self.iter().map(|p| p as &dyn ToSqlParam).collect();
-        stmt.bind_parameters(&params)
-    }
-    fn __bind_in_async(self, stmt: &mut StatementAsync<'_>) -> Result<(), Error> {
-        let params: Vec<&dyn ToSqlParam> = self.iter().map(|p| p as &dyn ToSqlParam).collect();
-        stmt.bind_parameters(&params)
+    fn __bind(self) -> Result<Vec<BoundParam>, Error> {
+        bind(self.iter().map(|p| p as &dyn ToSqlParam))
     }
 }
 
 impl Sealed for () {}
 impl Params for () {
-    #[inline]
-    fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<(), Error> {
-        stmt.bind_parameters(&[])
-    }
-    #[inline]
-    fn __bind_in_async(self, stmt: &mut StatementAsync<'_>) -> Result<(), Error> {
-        stmt.bind_parameters(&[])
+    fn __bind(self) -> Result<Vec<BoundParam>, Error> {
+        Ok(Vec::new())
     }
 }
 
-macro_rules! single_tuple_impl {
-    ($count:literal : $(($field:tt $ftype:ident)),* $(,)?) => {
+macro_rules! tuple_impl {
+    ($(($field:tt $ftype:ident)),* $(,)?) => {
         impl<$($ftype,)*> Sealed for ($($ftype,)*) where $($ftype: ToSqlParam,)* {}
         impl<$($ftype,)*> Params for ($($ftype,)*) where $($ftype: ToSqlParam,)* {
-            fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<(), Error> {
-                stmt.reset_parameter($count)?;
-                $({
-                    stmt.put_parameter(self.$field)?;
-                })+
-                Ok(())
-            }
-            fn __bind_in_async(self, stmt: &mut StatementAsync<'_>) -> Result<(), Error> {
-                stmt.reset_parameter($count)?;
-                $({
-                    stmt.put_parameter(self.$field)?;
-                })+
-                Ok(())
+            fn __bind(self) -> Result<Vec<BoundParam>, Error> {
+                bind([$(&self.$field as &dyn ToSqlParam),*].into_iter())
             }
         }
     }
 }
 
-single_tuple_impl!(1: (0 A));
-single_tuple_impl!(2: (0 A), (1 B));
-single_tuple_impl!(3: (0 A), (1 B), (2 C));
-single_tuple_impl!(4: (0 A), (1 B), (2 C), (3 D));
-single_tuple_impl!(5: (0 A), (1 B), (2 C), (3 D), (4 E));
-single_tuple_impl!(6: (0 A), (1 B), (2 C), (3 D), (4 E), (5 F));
-single_tuple_impl!(7: (0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G));
-single_tuple_impl!(8: (0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H));
-single_tuple_impl!(9: (0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I));
-single_tuple_impl!(10: (0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J));
-single_tuple_impl!(11: (0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K));
-single_tuple_impl!(12: (0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K), (11 L));
-single_tuple_impl!(13: (0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K), (11 L), (12 M));
-single_tuple_impl!(14: (0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K), (11 L), (12 M), (13 N));
-single_tuple_impl!(15: (0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K), (11 L), (12 M), (13 N), (14 O));
-single_tuple_impl!(16: (0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K), (11 L), (12 M), (13 N), (14 O), (15 P));
+tuple_impl!((0 A));
+tuple_impl!((0 A), (1 B));
+tuple_impl!((0 A), (1 B), (2 C));
+tuple_impl!((0 A), (1 B), (2 C), (3 D));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E), (5 F));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K), (11 L));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K), (11 L), (12 M));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K), (11 L), (12 M), (13 N));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K), (11 L), (12 M), (13 N), (14 O));
+tuple_impl!((0 A), (1 B), (2 C), (3 D), (4 E), (5 F), (6 G), (7 H), (8 I), (9 J), (10 K), (11 L), (12 M), (13 N), (14 O), (15 P));

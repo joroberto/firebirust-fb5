@@ -137,7 +137,8 @@ impl From<bool> for Param {
     }
 }
 
-pub trait ToSqlParam {
+/// `Sync` para que `&[&dyn ToSqlParam]` possa atravessar um `.await` numa tarefa de varias threads.
+pub trait ToSqlParam: Sync {
     fn to_value_blr_isnull(&self) -> (Vec<u8>, Vec<u8>, bool);
 
     /// Confere o valor antes de montar o pacote (texto grande demais para o BLR de 16 bits,
@@ -338,10 +339,64 @@ to_sql_param!(chrono::DateTime<chrono_tz::Tz>);
 to_sql_param!(Decimal);
 to_sql_param!(bool);
 
+/// Quem guarda o valor nao precisa emprestar uma fatia dele para passar como parametro.
+macro_rules! to_sql_param_as(
+    ($t:ty, $as:ident) => (
+        impl ToSqlParam for $t {
+            fn to_value_blr_isnull(&self) -> (Vec<u8>, Vec<u8>, bool) {
+                self.$as().to_value_blr_isnull()
+            }
+            fn validate(&self) -> Result<(), super::error::Error> {
+                self.$as().validate()
+            }
+        }
+    )
+);
+
+to_sql_param_as!(String, as_str);
+to_sql_param_as!(Vec<u8>, as_slice);
+
+impl<T: ToSqlParam> ToSqlParam for &T {
+    fn to_value_blr_isnull(&self) -> (Vec<u8>, Vec<u8>, bool) {
+        (**self).to_value_blr_isnull()
+    }
+    fn validate(&self) -> Result<(), super::error::Error> {
+        (**self).validate()
+    }
+}
+
+/// `None` e NULL.
+impl<T: ToSqlParam> ToSqlParam for Option<T> {
+    fn to_value_blr_isnull(&self) -> (Vec<u8>, Vec<u8>, bool) {
+        match self {
+            Some(value) => value.to_value_blr_isnull(),
+            None => Param::Null.to_value_blr_isnull(),
+        }
+    }
+    fn validate(&self) -> Result<(), super::error::Error> {
+        self.as_ref().map_or(Ok(()), T::validate)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    /// Valores com dono, emprestados e opcionais vao para o fio iguais aos basicos, e a
+    /// conferencia de tamanho vale para eles.
+    #[test]
+    fn owned_borrowed_and_optional_values_are_bound_like_the_basic_ones() {
+        let same = |a: &dyn ToSqlParam, b: &dyn ToSqlParam| a.to_value_blr_isnull() == b.to_value_blr_isnull();
+        let (text, bytes) = (String::from("ma\u{e7}\u{e3}"), vec![0u8, 255, 7]);
+        assert!(same(&text, &"ma\u{e7}\u{e3}") && same(&&text, &text) && same(&Some(&text), &text));
+        assert!(same(&bytes, &&[0u8, 255, 7][..]) && same(&Some(bytes.clone()), &bytes));
+        assert!(same(&Some(5i32), &5i32) && same(&&5i32, &5i32));
+        assert!(same(&None::<String>, &Param::Null) && same(&None::<i32>, &Param::Null));
+        let long = "x".repeat(MAX_TEXT_PARAM + 1);
+        assert!(long.validate().is_err() && (&long).validate().is_err() && Some(long).validate().is_err());
+        assert!(None::<String>.validate().is_ok());
+    }
 
     #[test]
     fn text_longer_than_the_16_bit_blr_is_refused_before_building_the_packet() {

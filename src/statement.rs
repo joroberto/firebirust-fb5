@@ -23,7 +23,6 @@
 use super::Connection;
 use super::Error;
 use super::cellvalue::CellValue;
-use super::param::ToSqlParam;
 use super::params::Params;
 use super::row::{MappedRows, Row, Rows};
 use super::xsqlvar::XSQLVar;
@@ -31,11 +30,12 @@ use super::*;
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 mod batch;
 #[cfg(test)]
 mod batch_tests;
-pub(crate) use batch::BatchEnd;
+pub(crate) use batch::{BatchEnd, ParamRows};
 pub use batch::{BatchError, BatchPhase, BatchSummary, BatchTransaction};
 
 pub(crate) const DSQL_CLOSE: i32 = 1;
@@ -159,136 +159,111 @@ pub struct QueryEnd {
     pub finished: bool,
 }
 
-pub struct Statement<'conn> {
-    conn: &'conn Connection,
+/// Valor no formato do fio, tipo (BLR) e se e nulo, como em `ToSqlParam`.
+pub(crate) type BoundParam = (Vec<u8>, Vec<u8>, bool);
+
+/// Um statement preparado, sem a conexao: quem o guarda e a passa a cada chamada. A versao
+/// assincrona o mantem na thread dona da conexao.
+pub(crate) struct StatementState {
     /// Transacao explicita do statement; `None` = a padrao da conexao (aberta sob demanda).
     explicit_trans: Option<i32>,
-    pub(crate) stmt_handle: i32,
+    stmt_handle: i32,
     stmt_type: u32,
-    pub(crate) xsqlda: Vec<XSQLVar>,
+    pub(crate) xsqlda: Arc<Vec<XSQLVar>>,
     autocommit: bool,
-    params: Vec<(Vec<u8>, Vec<u8>, bool)>,
     /// Descritor (BLR) das colunas de saida, montado na primeira execucao que le linhas.
     blr: Vec<u8>,
     /// Linhas pedidas ao servidor de cada vez.
     rows_per_fetch: u32,
     /// Linhas afetadas/lidas pela ultima execucao; `None` = o servidor nao informou.
-    last_affected: Option<usize>,
+    pub(crate) last_affected: Option<usize>,
 }
 
-impl Statement<'_> {
-    pub(super) fn new(
-        conn: &Connection,
+impl StatementState {
+    pub(crate) fn new(
         trans: Option<i32>,
         stmt_handle: i32,
         stmt_type: u32,
         xsqlda: Vec<XSQLVar>,
         autocommit: bool,
         rows_per_fetch: u32,
-    ) -> Statement<'_> {
-        Statement {
-            conn,
+    ) -> StatementState {
+        StatementState {
             explicit_trans: trans,
             stmt_handle,
             stmt_type,
-            xsqlda,
+            xsqlda: Arc::new(xsqlda),
             autocommit,
-            params: Vec::new(),
             blr: Vec::new(),
             rows_per_fetch,
             last_affected: Some(0),
         }
     }
 
-    #[inline]
-    pub(crate) fn bind_parameters(&mut self, params: &[&dyn ToSqlParam]) -> Result<(), Error> {
-        self.params = Vec::new();
-        for p in params.iter() {
-            p.validate()?;
-            self.params.push(p.to_value_blr_isnull());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn reset_parameter(&mut self, _capacity: usize) -> Result<(), Error> {
-        self.params = Vec::new();
-        Ok(())
-    }
-
-    pub(crate) fn put_parameter<T: ToSqlParam>(&mut self, param: T) -> Result<(), Error> {
-        param.validate()?;
-        self.params.push(param.to_value_blr_isnull());
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_connection(&self) -> &Connection {
-        self.conn
-    }
-
-    fn trans(&self) -> Result<i32, Error> {
+    fn trans(&self, conn: &Connection) -> Result<i32, Error> {
         match self.explicit_trans {
             Some(handle) => Ok(handle),
-            None => self.conn.default_trans(),
+            None => conn.default_trans(),
         }
     }
 
     /// Troca o id de um BLOB que nao veio junto da linha pelo conteudo, lido na transacao `trans`.
     /// Falha de leitura e erro do chamador: nunca vira valor vazio.
-    fn resolve_blob(&self, cell: &mut CellValue, trans: i32) -> Result<(), Error> {
+    fn resolve_blob(&self, conn: &Connection, cell: &mut CellValue, trans: i32) -> Result<(), Error> {
         if let CellValue::BlobBinary(content) | CellValue::BlobText(content) = cell {
-            *content = self.conn._get_blob_segments(content, trans)?;
+            *content = conn._get_blob_segments(content, trans)?;
         }
         Ok(())
     }
 
     fn resolve_blobs(
         &self,
+        conn: &Connection,
         rows: &mut VecDeque<Vec<CellValue>>,
         pending: &[(usize, usize)],
         trans: i32,
     ) -> Result<(), Error> {
         for &(row, column) in pending {
-            self.resolve_blob(&mut rows[row][column], trans)?;
+            self.resolve_blob(conn, &mut rows[row][column], trans)?;
         }
         Ok(())
     }
 
-    pub fn query<P: Params>(&mut self, params: P) -> Result<Rows, Error> {
-        let result = self.query_inner(params);
+    pub(crate) fn query(&mut self, conn: &Connection, params: Result<Vec<BoundParam>, Error>) -> Result<Rows, Error> {
+        let result = self.query_inner(conn, params);
         // Erro num statement com autocommit: a transacao padrao nao fica aberta (desde que nao
         // haja trabalho pendente de statements sem autocommit nem snapshot mantido).
         if result.is_err() && should_autocommit(self.autocommit, self.explicit_trans) {
-            self.conn.release_default_if_clean();
+            conn.release_default_if_clean();
         }
         result
     }
 
-    fn query_inner<P: Params>(&mut self, params: P) -> Result<Rows, Error> {
-        params.__bind_in(self)?;
+    fn query_inner(&mut self, conn: &Connection, params: Result<Vec<BoundParam>, Error>) -> Result<Rows, Error> {
+        let params = params?;
         let mut rows: VecDeque<Vec<CellValue>> = VecDeque::new();
         let mut pending = Vec::new();
-        let trans = self.trans()?;
+        let trans = self.trans(conn)?;
         // Sem autocommit na transacao padrao, TODA execucao (SELECT incluido) e trabalho pendente
         // ate o commit explicito: no Firebird 5 um DML com RETURNING de varias linhas chega como
         // SELECT, entao o tipo nao distingue leitura de gravacao. A limpeza automatica so vale
         // para os caminhos com autocommit.
         if self.explicit_trans.is_none() && !self.autocommit {
-            self.conn.mark_dirty();
+            conn.mark_dirty();
         }
 
         if opens_cursor(self.stmt_type) {
             // Pipeline execute+fetch: sends both ops before reading responses
             self.describe_output()?;
-            self.conn._execute_and_request_rows(
+            conn._execute_and_request_rows(
                 trans,
                 self.stmt_handle,
-                self.params.as_slice(),
+                &params,
                 &self.blr,
                 self.rows_per_fetch,
             )?;
-            let cursor = OpenCursor { conn: self.conn, stmt_handle: self.stmt_handle };
-            let mut batch = self.conn._read_rows(trans, &self.xsqlda, usize::MAX)?.complete()?;
+            let cursor = OpenCursor { conn, stmt_handle: self.stmt_handle };
+            let mut batch = conn._read_rows(trans, &self.xsqlda, usize::MAX)?.complete()?;
             loop {
                 let before = rows.len();
                 pending.extend(batch.pending.iter().map(|(row, column)| (before + row, *column)));
@@ -296,13 +271,13 @@ impl Statement<'_> {
                 if !batch.more {
                     break;
                 }
-                batch = self
-                    .conn
+                conn.check_interrupt()?;
+                batch = conn
                     ._fetch(trans, self.stmt_handle, self.rows_per_fetch, &self.xsqlda, usize::MAX)?
                     .complete()?;
             }
 
-            self.resolve_blobs(&mut rows, &pending, trans)?;
+            self.resolve_blobs(conn, &mut rows, &pending, trans)?;
             self.last_affected = Some(rows.len());
             // Autocommit na transacao padrao: fim da leitura encerra a transacao.
             if should_autocommit(self.autocommit, self.explicit_trans) {
@@ -313,32 +288,162 @@ impl Statement<'_> {
         } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
             // EXECUTE PROCEDURE com saida e DML ... RETURNING: uma linha so, por op_execute2.
             self.describe_output()?;
-            let answer = self.conn._execute_singleton(
+            let answer = conn._execute_singleton(
                 trans,
                 self.stmt_handle,
-                self.params.as_slice(),
+                &params,
                 &self.blr,
                 &self.xsqlda,
             )?;
             rows.extend(answer.rows);
-            self.resolve_blobs(&mut rows, &answer.pending, trans)?;
+            self.resolve_blobs(conn, &mut rows, &answer.pending, trans)?;
             self.last_affected = Some(rows.len());
             if should_autocommit(self.autocommit, self.explicit_trans) {
-                self.conn.finish_autocommit()?;
+                conn.finish_autocommit()?;
             }
         } else {
-            self.last_affected = self.conn._execute_statement(
+            self.last_affected = conn._execute_statement(
                 trans,
                 self.stmt_handle,
                 self.stmt_type,
-                self.params.as_slice(),
+                &params,
             )?;
             if should_autocommit(self.autocommit, self.explicit_trans) {
-                self.conn.finish_autocommit()?;
+                conn.finish_autocommit()?;
             }
         }
 
         Ok(Rows::new(rows))
+    }
+
+    pub(crate) fn query_each<F>(
+        &mut self,
+        conn: &Connection,
+        params: Result<Vec<BoundParam>, Error>,
+        mut each: F,
+    ) -> Result<QueryEnd, Error>
+    where
+        F: FnMut(&Row) -> Result<ControlFlow<()>, Error>,
+    {
+        let autocommit = should_autocommit(self.autocommit, self.explicit_trans);
+        // Declarado antes do cursor: sai depois dele.
+        let _undo = autocommit.then(|| UndoOnDrop(conn));
+        let params = params?;
+        let trans = self.trans(conn)?;
+        if self.explicit_trans.is_none() && !self.autocommit {
+            conn.mark_dirty();
+        }
+        let commit = autocommit && !conn.has_pending_work();
+        self.last_affected = Some(0);
+
+        let (cursor, mut batch) = if opens_cursor(self.stmt_type) {
+            self.describe_output()?;
+            conn._execute_and_request_rows(
+                trans,
+                self.stmt_handle,
+                &params,
+                &self.blr,
+                self.rows_per_fetch,
+            )?;
+            let cursor = OpenCursor { conn, stmt_handle: self.stmt_handle };
+            (Some(cursor), conn._read_rows(trans, &self.xsqlda, EACH_INLINE_ROOM)?)
+        } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
+            self.describe_output()?;
+            let answer = conn._execute_singleton(
+                trans,
+                self.stmt_handle,
+                &params,
+                &self.blr,
+                &self.xsqlda,
+            )?;
+            (None, answer)
+        } else {
+            self.last_affected = conn._execute_statement(
+                trans,
+                self.stmt_handle,
+                self.stmt_type,
+                &params,
+            )?;
+            if commit {
+                conn.finish_autocommit()?;
+            }
+            return Ok(QueryEnd { rows: 0, finished: true });
+        };
+
+        // Cada lote e lido inteiro antes da primeira chamada: durante `each` nao ha resposta de
+        // linhas por ler.
+        let mut end = QueryEnd { rows: 0, finished: true };
+        loop {
+            let mut pending = batch.pending.into_iter().peekable();
+            for (i, mut row) in batch.rows.into_iter().enumerate() {
+                while let Some((_, column)) = pending.next_if(|(r, _)| *r == i) {
+                    self.resolve_blob(conn, &mut row[column], trans)?;
+                }
+                conn.check_interrupt()?;
+                end.rows += 1;
+                self.last_affected = Some(end.rows);
+                if each(&Row::new(row))?.is_break() {
+                    end.finished = false;
+                    break;
+                }
+            }
+            if let Some(e) = batch.error {
+                return Err(e);
+            }
+            if !end.finished || !batch.more {
+                break;
+            }
+            batch = conn._fetch(
+                trans,
+                self.stmt_handle,
+                self.rows_per_fetch,
+                &self.xsqlda,
+                EACH_INLINE_ROOM,
+            )?;
+        }
+
+        match cursor {
+            Some(cursor) if commit => cursor.close_and_commit()?,
+            None if commit => conn.finish_autocommit()?,
+            _ => {}
+        }
+        Ok(end)
+    }
+
+    fn describe_output(&mut self) -> Result<(), Error> {
+        if self.blr.is_empty() {
+            self.blr = columns_blr(&self.xsqlda)?;
+        }
+        Ok(())
+    }
+
+    /// Solta o statement no servidor. Com autocommit (inclusive sem ter sido executado), a transacao
+    /// padrao que o prepare abriu nao fica aberta.
+    pub(crate) fn release(&self, conn: &Connection) {
+        conn._free_statement(self.stmt_handle, DSQL_DROP);
+        if should_autocommit(self.autocommit, self.explicit_trans) {
+            conn.release_default_if_clean();
+        }
+    }
+}
+
+pub struct Statement<'conn> {
+    conn: &'conn Connection,
+    state: StatementState,
+}
+
+impl Statement<'_> {
+    pub(crate) fn new(conn: &Connection, state: StatementState) -> Statement<'_> {
+        Statement { conn, state }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_connection(&self) -> &Connection {
+        self.conn
+    }
+
+    pub fn query<P: Params>(&mut self, params: P) -> Result<Rows, Error> {
+        self.state.query(self.conn, params.__bind())
     }
 
     /// Como `query`, mas entrega cada linha a `each` em vez de guardar todas: a memoria e a de um
@@ -366,93 +471,12 @@ impl Statement<'_> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn query_each<P, F>(&mut self, params: P, mut each: F) -> Result<QueryEnd, Error>
+    pub fn query_each<P, F>(&mut self, params: P, each: F) -> Result<QueryEnd, Error>
     where
         P: Params,
         F: FnMut(&Row) -> Result<ControlFlow<()>, Error>,
     {
-        let autocommit = should_autocommit(self.autocommit, self.explicit_trans);
-        // Declarado antes do cursor: sai depois dele.
-        let _undo = autocommit.then(|| UndoOnDrop(self.conn));
-        params.__bind_in(self)?;
-        let trans = self.trans()?;
-        if self.explicit_trans.is_none() && !self.autocommit {
-            self.conn.mark_dirty();
-        }
-        let commit = autocommit && !self.conn.has_pending_work();
-        self.last_affected = Some(0);
-
-        let (cursor, mut batch) = if opens_cursor(self.stmt_type) {
-            self.describe_output()?;
-            self.conn._execute_and_request_rows(
-                trans,
-                self.stmt_handle,
-                self.params.as_slice(),
-                &self.blr,
-                self.rows_per_fetch,
-            )?;
-            let cursor = OpenCursor { conn: self.conn, stmt_handle: self.stmt_handle };
-            (Some(cursor), self.conn._read_rows(trans, &self.xsqlda, EACH_INLINE_ROOM)?)
-        } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
-            self.describe_output()?;
-            let answer = self.conn._execute_singleton(
-                trans,
-                self.stmt_handle,
-                self.params.as_slice(),
-                &self.blr,
-                &self.xsqlda,
-            )?;
-            (None, answer)
-        } else {
-            self.last_affected = self.conn._execute_statement(
-                trans,
-                self.stmt_handle,
-                self.stmt_type,
-                self.params.as_slice(),
-            )?;
-            if commit {
-                self.conn.finish_autocommit()?;
-            }
-            return Ok(QueryEnd { rows: 0, finished: true });
-        };
-
-        // Cada lote e lido inteiro antes da primeira chamada: durante `each` nao ha resposta de
-        // linhas por ler.
-        let mut end = QueryEnd { rows: 0, finished: true };
-        loop {
-            let mut pending = batch.pending.into_iter().peekable();
-            for (i, mut row) in batch.rows.into_iter().enumerate() {
-                while let Some((_, column)) = pending.next_if(|(r, _)| *r == i) {
-                    self.resolve_blob(&mut row[column], trans)?;
-                }
-                end.rows += 1;
-                self.last_affected = Some(end.rows);
-                if each(&Row::new(row))?.is_break() {
-                    end.finished = false;
-                    break;
-                }
-            }
-            if let Some(e) = batch.error {
-                return Err(e);
-            }
-            if !end.finished || !batch.more {
-                break;
-            }
-            batch = self.conn._fetch(
-                trans,
-                self.stmt_handle,
-                self.rows_per_fetch,
-                &self.xsqlda,
-                EACH_INLINE_ROOM,
-            )?;
-        }
-
-        match cursor {
-            Some(cursor) if commit => cursor.close_and_commit()?,
-            None if commit => self.conn.finish_autocommit()?,
-            _ => {}
-        }
-        Ok(end)
+        self.state.query_each(self.conn, params.__bind(), each)
     }
 
     pub fn query_map<T, P, F>(&mut self, params: P, f: F) -> Result<MappedRows<F>, Error>
@@ -469,11 +493,11 @@ impl Statement<'_> {
     }
 
     pub fn column_count(&self) -> usize {
-        self.xsqlda.len()
+        self.state.xsqlda.len()
     }
 
     pub fn column_names(&self) -> Vec<&str> {
-        self.xsqlda.iter().map(|x| x.aliasname.as_str()).collect()
+        column_names(&self.state.xsqlda)
     }
 
     /// Get the number of rows affected by the last execute/query operation.
@@ -483,58 +507,20 @@ impl Statement<'_> {
     /// Se o servidor nao informou a contagem, devolve 0; quem precisa distinguir "nenhuma linha"
     /// de "contagem desconhecida" usa [`Statement::affected_rows`].
     pub fn rowcount(&self) -> usize {
-        self.last_affected.unwrap_or(0)
+        self.state.last_affected.unwrap_or(0)
     }
 
     /// Linhas afetadas pela ultima execucao: `Some(n)` quando o servidor informou (INSERT/UPDATE/
     /// DELETE: inseridas + alteradas + apagadas; consultas: linhas lidas), `None` quando a contagem
     /// nao veio (ausente, malformada ou erro no pedido dela).
     pub fn affected_rows(&self) -> Option<usize> {
-        self.last_affected
+        self.state.last_affected
     }
 
     /// Get column metadata for all columns (DB-API 2.0 style description).
     /// Returns a vector of ColumnInfo structs with detailed metadata for each column.
     pub fn description(&self) -> Vec<ColumnInfo> {
-        self.xsqlda
-            .iter()
-            .map(|x| {
-                // Calculate display size for character types
-                let display_size = match x.sqltype {
-                    super::SQL_TYPE_TEXT | super::SQL_TYPE_VARYING => Some(x.sqllen),
-                    _ => None,
-                };
-
-                // Calculate precision for numeric types
-                let precision = match x.sqltype {
-                    super::SQL_TYPE_SHORT => Some(5),
-                    super::SQL_TYPE_LONG => Some(10),
-                    super::SQL_TYPE_INT64 => Some(19),
-                    super::SQL_TYPE_INT128 => Some(38),
-                    super::SQL_TYPE_DEC64 => Some(16),
-                    super::SQL_TYPE_DEC128 => Some(34),
-                    super::SQL_TYPE_DEC_FIXED => Some(x.sqllen),
-                    _ => None,
-                };
-
-                ColumnInfo {
-                    name: if x.aliasname.is_empty() {
-                        x.fieldname.clone()
-                    } else {
-                        x.aliasname.clone()
-                    },
-                    type_code: x.sqltype,
-                    display_size,
-                    internal_size: x.sqllen,
-                    precision,
-                    scale: x.sqlscale,
-                    nullable: x.null_ok,
-                    field_name: x.fieldname.clone(),
-                    table_name: x.relname.clone(),
-                    owner_name: x.ownname.clone(),
-                }
-            })
-            .collect()
+        describe_columns(&self.state.xsqlda)
     }
 
     pub fn column_metadata(
@@ -550,40 +536,91 @@ impl Statement<'_> {
         &str, // relname
         &str, // ownname
     )> {
-        if col < self.xsqlda.len() {
-            let x = &self.xsqlda[col];
-            let meta_data = (
-                x.sqltype,
-                x.sqlscale,
-                x.sqlsubtype,
-                x.sqllen,
-                x.null_ok,
-                x.fieldname.as_str(),
-                x.relname.as_str(),
-                x.ownname.as_str(),
-            );
-            Some(meta_data)
-        } else {
-            None
-        }
-    }
-
-    fn describe_output(&mut self) -> Result<(), Error> {
-        if self.blr.is_empty() {
-            self.blr = columns_blr(&self.xsqlda)?;
-        }
-        Ok(())
+        column_metadata(&self.state.xsqlda, col)
     }
 }
 
 impl Drop for Statement<'_> {
     fn drop(&mut self) {
-        self.conn._free_statement(self.stmt_handle, DSQL_DROP);
-        // Statement com autocommit descartado (inclusive sem ter sido executado): a transacao
-        // padrao que o prepare abriu nao fica aberta.
-        if should_autocommit(self.autocommit, self.explicit_trans) {
-            self.conn.release_default_if_clean();
-        }
+        self.state.release(self.conn);
+    }
+}
+
+pub(crate) fn column_names(xsqlda: &[XSQLVar]) -> Vec<&str> {
+    xsqlda.iter().map(|x| x.aliasname.as_str()).collect()
+}
+
+/// Tipo, escala, subtipo, tamanho, aceita nulo, campo, tabela e dono de uma coluna.
+pub type ColumnMetadata<'a> = (
+    u32,  // sqltype
+    i32,  // sqlscale
+    i32,  // sqlsubtype
+    i32,  // sqllen
+    bool, // null_ok
+    &'a str, // fieldname
+    &'a str, // relname
+    &'a str, // ownname
+);
+
+pub(crate) fn describe_columns(xsqlda: &[XSQLVar]) -> Vec<ColumnInfo> {
+    xsqlda
+        .iter()
+        .map(|x| {
+            // Calculate display size for character types
+            let display_size = match x.sqltype {
+                super::SQL_TYPE_TEXT | super::SQL_TYPE_VARYING => Some(x.sqllen),
+                _ => None,
+            };
+
+            // Calculate precision for numeric types
+            let precision = match x.sqltype {
+                super::SQL_TYPE_SHORT => Some(5),
+                super::SQL_TYPE_LONG => Some(10),
+                super::SQL_TYPE_INT64 => Some(19),
+                super::SQL_TYPE_INT128 => Some(38),
+                super::SQL_TYPE_DEC64 => Some(16),
+                super::SQL_TYPE_DEC128 => Some(34),
+                super::SQL_TYPE_DEC_FIXED => Some(x.sqllen),
+                _ => None,
+            };
+
+            ColumnInfo {
+                name: if x.aliasname.is_empty() {
+                    x.fieldname.clone()
+                } else {
+                    x.aliasname.clone()
+                },
+                type_code: x.sqltype,
+                display_size,
+                internal_size: x.sqllen,
+                precision,
+                scale: x.sqlscale,
+                nullable: x.null_ok,
+                field_name: x.fieldname.clone(),
+                table_name: x.relname.clone(),
+                owner_name: x.ownname.clone(),
+            }
+        })
+        .collect()
+}
+
+
+pub(crate) fn column_metadata(xsqlda: &[XSQLVar], col: usize) -> Option<ColumnMetadata<'_>> {
+    if col < xsqlda.len() {
+        let x = &xsqlda[col];
+        let meta_data = (
+            x.sqltype,
+            x.sqlscale,
+            x.sqlsubtype,
+            x.sqllen,
+            x.null_ok,
+            x.fieldname.as_str(),
+            x.relname.as_str(),
+            x.ownname.as_str(),
+        );
+        Some(meta_data)
+    } else {
+        None
     }
 }
 

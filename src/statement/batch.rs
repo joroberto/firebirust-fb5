@@ -88,9 +88,6 @@ const BLR_SHORT: u8 = 7;
 const BLR_LONG: u8 = 8;
 const BLR_INT64: u8 = 16;
 
-/// Valor, BLR e se e nulo, como em `ToSqlParam`.
-type BoundParam = (Vec<u8>, Vec<u8>, bool);
-
 /// Todas as linhas ja convertidas, num bloco so de memoria.
 #[derive(Default)]
 pub(crate) struct ParamRows {
@@ -160,6 +157,19 @@ impl Column {
 }
 
 impl ParamRows {
+    /// Converte todas as linhas; no erro, diz qual delas foi recusada.
+    pub(crate) fn collect<I>(rows: I) -> Result<ParamRows, (usize, Error)>
+    where
+        I: IntoIterator,
+        I::Item: Params,
+    {
+        let mut converted = ParamRows::default();
+        for (i, row) in rows.into_iter().enumerate() {
+            row.__bind().and_then(|params| converted.push(params)).map_err(|e| (i, e))?;
+        }
+        Ok(converted)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.rows
     }
@@ -334,13 +344,21 @@ impl Statement<'_> {
         I: IntoIterator,
         I::Item: Params,
     {
+        self.state.execute_many(self.conn, ParamRows::collect(rows))
+    }
+}
+
+impl StatementState {
+    pub(crate) fn execute_many(
+        &mut self,
+        conn: &Connection,
+        rows: Result<ParamRows, (usize, Error)>,
+    ) -> Result<BatchSummary, BatchError> {
         self.last_affected = None;
-        let conn = self.conn;
         let autocommit = should_autocommit(self.autocommit, self.explicit_trans);
         let own = autocommit && !conn.has_pending_work();
         let undone = if own { BatchTransaction::RolledBack } else { BatchTransaction::LeftToCaller };
-        // Recusa antes de enviar (ou `panic` de quem gera as linhas): a transacao que o prepare
-        // abriu nao fica aberta.
+        // Recusa antes de enviar: a transacao que o prepare abriu nao fica aberta.
         let _undo = autocommit.then(|| UndoOnDrop(conn));
 
         let refuse = |row, error| BatchError {
@@ -353,12 +371,7 @@ impl Statement<'_> {
             transaction: undone,
         };
         self.check_batch(autocommit && !own).map_err(|e| refuse(None, e))?;
-        let mut converted = ParamRows::default();
-        for (i, row) in rows.into_iter().enumerate() {
-            row.__bind_in(self)
-                .and_then(|_| converted.push(std::mem::take(&mut self.params)))
-                .map_err(|e| refuse(Some(i), e))?;
-        }
+        let converted = rows.map_err(|(row, e)| refuse(Some(row), e))?;
         if converted.len() == 0 {
             self.last_affected = Some(0);
             return Ok(BatchSummary { affected: Vec::new(), cleanup_error: None });
@@ -374,7 +387,7 @@ impl Statement<'_> {
             unknown: None,
             open: false,
         };
-        let sent = self.trans().and_then(|trans| self.send_batch(&converted, trans, &mut progress));
+        let sent = self.trans(conn).and_then(|trans| self.send_batch(conn, &converted, trans, &mut progress));
         let how = match (own, &sent) {
             (false, _) => BatchEnd::Keep,
             (true, Ok(())) => BatchEnd::Commit,
@@ -431,27 +444,28 @@ impl Statement<'_> {
     }
 
     /// Manda e executa as linhas, sem encerrar nada: pelo lote nativo ou, se nao der, uma a uma.
-    fn send_batch(&self, rows: &ParamRows, trans: i32, progress: &mut Progress) -> Result<(), Error> {
+    fn send_batch(&self, conn: &Connection, rows: &ParamRows, trans: i32, progress: &mut Progress) -> Result<(), Error> {
         let native = rows.len() > 1
-            && self.conn.has_native_batch()
+            && conn.has_native_batch()
             && self.stmt_type != ISC_INFO_SQL_STMT_EXEC_PROCEDURE;
         if let Some(format) = native.then(|| rows.format()).flatten() {
-            self.conn._open_batch(self.stmt_handle, &format.blr, format.length, &mut progress.open)?;
+            conn._open_batch(self.stmt_handle, &format.blr, format.length, &mut progress.open)?;
             if progress.open {
-                return self.send_native_batch(rows, &format, trans, progress);
+                return self.send_native_batch(conn, rows, &format, trans, progress);
             }
             // Recusado sem que nenhuma linha saisse. Se o servidor falhou depois de criar o lote,
             // isto o solta; sem lote, e um erro que a limpeza ignora.
-            self.conn._free_statement(self.stmt_handle, DSQL_CLOSE);
+            conn._free_statement(self.stmt_handle, DSQL_CLOSE);
         }
 
         progress.phase = BatchPhase::Execute;
         for row in 0..rows.len() {
-            match self.conn._execute_statement(trans, self.stmt_handle, self.stmt_type, &rows.params(row)) {
+            conn.check_interrupt()?;
+            match conn._execute_statement(trans, self.stmt_handle, self.stmt_type, &rows.params(row)) {
                 Ok(affected) => progress.affected.push(affected),
                 Err(e) => {
                     progress.row = Some(row);
-                    if self.conn.is_broken() {
+                    if conn.is_broken() {
                         progress.unknown = Some(row..row + 1);
                     }
                     return Err(e);
@@ -461,14 +475,22 @@ impl Statement<'_> {
         Ok(())
     }
 
-    fn send_native_batch(&self, rows: &ParamRows, format: &Format, trans: i32, progress: &mut Progress) -> Result<(), Error> {
+    fn send_native_batch(
+        &self,
+        conn: &Connection,
+        rows: &ParamRows,
+        format: &Format,
+        trans: i32,
+        progress: &mut Progress,
+    ) -> Result<(), Error> {
         let per_packet = (MAX_PACKET / format.aligned).max(1);
         let per_group = (MAX_GROUP / format.aligned).max(1);
         for start in (0..rows.len()).step_by(per_group) {
+            conn.check_interrupt()?;
             let group = start..rows.len().min(start + per_group);
             progress.phase = BatchPhase::Send;
             let mut executing = false;
-            let answer = self.conn._execute_batch_group(
+            let answer = conn._execute_batch_group(
                 self.stmt_handle,
                 trans,
                 group.clone(),

@@ -384,6 +384,31 @@ const LEFTOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 const LEFTOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Poe em `message` o texto de um erro com `@1` a `@9` trocados pelos argumentos, como o servidor
+/// faz: numa passada so, sem reler o que ja foi encaixado. Argumento que nao veio deixa a marca.
+fn fill_message(template: &str, args: &[String], message: &mut String) {
+    // Em `errmsgs` o fim de linha esta escrito como `\` e `n`.
+    let line = template.strip_suffix("\\n");
+    let mut parts = line.unwrap_or(template).split('@');
+    message.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let number = part.chars().next().and_then(|c| c.to_digit(10)).unwrap_or(0) as usize;
+        match number.checked_sub(1).and_then(|n| args.get(n)) {
+            Some(arg) => {
+                message.push_str(arg);
+                message.push_str(&part[1..]);
+            }
+            None => {
+                message.push('@');
+                message.push_str(part);
+            }
+        }
+    }
+    if line.is_some() {
+        message.push('\n');
+    }
+}
+
 /// Junta os pedacos `[tamanho: 2 bytes LE][dados]` em `blob`; `false` = nao fecham exatos.
 fn append_segments(mut raw: &[u8], blob: &mut Vec<u8>) -> bool {
     while let Some((size, rest)) = raw.split_first_chunk::<2>() {
@@ -512,6 +537,10 @@ impl WireProtocol {
         })
     }
 
+    pub(crate) fn stream(&self) -> &std::net::TcpStream {
+        self.channel.stream()
+    }
+
     fn pack_u32(&mut self, n: u32) -> () {
         self.write_buf.extend_from_slice(&n.to_be_bytes());
     }
@@ -611,8 +640,10 @@ impl WireProtocol {
         let mut sql_code: i32 = 0;
         let mut gds_code: u32 = 0;
         let mut gds_codes: HashSet<u32> = HashSet::new();
-        let mut num_arg = 0;
         let mut message = String::new();
+        // Texto do erro atual e os argumentos que ja chegaram para ele.
+        let mut template = "";
+        let mut args: Vec<String> = Vec::new();
         // Argumentos que seguem um isc_arg_warning pertencem ao aviso: sao consumidos para
         // manter o fluxo alinhado, mas nao viram erro, mensagem nem codigo SQL.
         let mut in_warning = false;
@@ -625,8 +656,9 @@ impl WireProtocol {
                     if gds_code != 0 {
                         in_warning = false;
                         gds_codes.insert(gds_code);
-                        message.push_str(errmsgs::error_message_by_id(gds_code));
-                        num_arg = 0;
+                        fill_message(template, &args, &mut message);
+                        template = errmsgs::error_message_by_id(gds_code);
+                        args.clear();
                     }
                 }
                 ISC_ARG_WARNING => {
@@ -634,28 +666,23 @@ impl WireProtocol {
                     let code = self.read_u32()?;
                     if code != 0 {
                         in_warning = true;
-                        num_arg = 0;
                     }
                 }
                 ISC_ARG_NUMBER => {
                     let num = self.read_u32()? as i32;
-                    num_arg += 1;
                     if !in_warning {
                         if gds_code == 335544436 {
                             sql_code = num;
                         }
-                        let place_folder = format!("@{}", num_arg);
-                        message = message.replace(&place_folder, &num.to_string());
+                        args.push(num.to_string());
                     }
                 }
                 ISC_ARG_STRING => {
                     let nbytes = self.read_u32()? as usize;
                     let nbytes = self.bounded(nbytes, MAX_TEXT)?;
                     let s = utils::bytes_to_str(self.channel.view_aligned(nbytes)?);
-                    num_arg += 1;
                     if !in_warning {
-                        let place_folder = format!("@{}", num_arg);
-                        message = message.replace(&place_folder, &s);
+                        args.push(s);
                     }
                 }
                 ISC_ARG_INTERPRETED => {
@@ -663,6 +690,8 @@ impl WireProtocol {
                     let nbytes = self.bounded(nbytes, MAX_TEXT)?;
                     let s = utils::bytes_to_str(self.channel.view_aligned(nbytes)?);
                     if !in_warning {
+                        fill_message(std::mem::take(&mut template), &args, &mut message);
+                        args.clear();
                         message.push_str(&s);
                     }
                 }
@@ -685,6 +714,8 @@ impl WireProtocol {
 
             n = self.read_u32()?;
         }
+
+        fill_message(template, &args, &mut message);
 
         Ok((gds_codes, sql_code, message))
     }
@@ -2437,6 +2468,21 @@ pub(crate) mod fluxo_de_fio {
         assert!(e.message.contains("-204"), "{}", e.message);
     }
 
+    /// O texto de um argumento nao e modelo: `@2` dentro dele fica como veio, e os argumentos do
+    /// segundo erro nao entram na mensagem do primeiro.
+    #[test]
+    fn an_argument_is_never_read_as_part_of_the_message_template() {
+        let text = |s: &str| [u32b(ISC_ARG_STRING), xdr(s.as_bytes())].concat();
+        let unique = [u32b(ISC_ARG_GDS), u32b(335544665)].concat();
+        let status = [unique.clone(), text("PK_@2_@1"), text("T"), unique, text("OUTRA"), text("U")].concat();
+        let mut wp = wire(response(0, &status), 5);
+        let Err(Error::FirebirdError(e)) = wp.op_response() else { panic!("era para dar erro") };
+        let line = |key: &str, table: &str| {
+            format!("violation of PRIMARY or UNIQUE KEY constraint \"{key}\" on table \"{table}\"\n")
+        };
+        assert_eq!(e.message, line("PK_@2_@1", "T") + &line("OUTRA", "U"));
+    }
+
     /// WireProtocol ligado a um servidor que escreve `bytes`, fica calado e desliga quando o
     /// cliente se despede (op_detach).
     pub(crate) fn wire(bytes: Vec<u8>, socket_timeout: u64) -> WireProtocol {
@@ -2452,7 +2498,7 @@ pub(crate) mod fluxo_de_fio {
     }
 
     /// Como `wire`, mas o servidor nunca reage a nada (rede meio aberta).
-    fn mute_wire(bytes: Vec<u8>, socket_timeout: u64) -> WireProtocol {
+    pub(crate) fn mute_wire(bytes: Vec<u8>, socket_timeout: u64) -> WireProtocol {
         wire_to(bytes, socket_timeout, |_| thread::sleep(Duration::from_secs(8)))
     }
 

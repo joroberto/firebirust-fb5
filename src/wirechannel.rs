@@ -116,6 +116,10 @@ impl WireChannel {
         })
     }
 
+    pub(crate) fn stream(&self) -> &TcpStream {
+        &self.stream
+    }
+
     /// Set read timeout for the underlying socket
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> Result<(), Error> {
         self.stream.set_read_timeout(timeout)?;

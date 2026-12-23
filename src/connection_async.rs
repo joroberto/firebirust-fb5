@@ -1,340 +1,433 @@
-// MIT License
-//
-// Copyright (c) 2021-2024 Hajime Nakagami<nakagami@gmail.com>
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
+//! API assincrona: a mesma da sincrona, com `.await`. O motor esta em `worker.rs`.
 
-#![allow(dead_code)]
+use std::future::Future;
+use std::marker::PhantomData;
+use std::ops::ControlFlow;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
-use super::cellvalue::CellValue;
 use super::conn_params::ConnParams;
+use super::connection::Connection;
 use super::error::Error;
 use super::params::Params;
-use super::statement_async::StatementAsync;
-use super::transaction_async::*;
-use super::wireprotocol_async::*;
+use super::row::{MappedRows, Row, Rows};
+use super::statement::{
+    BatchError, BatchPhase, BatchSummary, BatchTransaction, ColumnInfo, ColumnMetadata, ParamRows, QueryEnd,
+    StatementState, column_metadata, column_names, describe_columns,
+};
+use super::transaction::TransactionOptions;
+use super::worker::{self, Handle, Pending};
 use super::xsqlvar::XSQLVar;
-use super::*;
 
+/// Conexao assincrona, para qualquer runtime (tokio, async-std, smol ou nenhum).
+///
+/// Cada uma tem uma thread propria que fala com o servidor. Soltar a conexao volta na hora e essa
+/// thread desliga do servidor sozinha; quem precisa saber que ja desligou usa [`close`](Self::close).
+///
+/// Largar uma future no meio (um `timeout` do runtime, por exemplo) deixa a conexao pronta para o
+/// proximo comando, mas um comando com autocommit que ja tinha saido pode ter sido confirmado. Se o
+/// servidor nao responde, a operacao largada e cortada em `socket_timeout` segundos (30 sem essa
+/// opcao) e a conexao fica [`is_broken`](Self::is_broken).
+///
+/// ```no_run
+/// # use firebirust::{ConnectionAsync, Error};
+/// # async fn exemplo() -> Result<(), Error> {
+/// let mut conn = ConnectionAsync::connect("firebird://user:pass@host/database").await?;
+/// let mut stmt = conn.prepare("SELECT NAME FROM T WHERE ID > ?").await?;
+/// for row in stmt.query((10,)).await? {
+///     println!("{}", row.get::<String>(0)?);
+/// }
+/// drop(stmt);
+/// let mut trans = conn.transaction().await?;
+/// trans.execute("DELETE FROM T WHERE ID = ?", (10,)).await?;
+/// trans.commit().await?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct ConnectionAsync {
-    wp: RefCell<WireProtocolAsync>,
-    trans_handle: i32, // transaction for operating from connection methods
-    conn_params: ConnParams,
-    conn_options: HashMap<String, String>,
+    pub(crate) handle: Handle,
 }
 
 impl ConnectionAsync {
-    pub async fn connect(conn_string: &str) -> Result<ConnectionAsync, Error> {
-        let (conn_params, conn_options) = ConnParams::from_url(conn_string)?;
-        let mut wp = WireProtocolAsync::new(&conn_params, &conn_options).await?;
-        let (client_public, client_secret) = srp::get_client_seed();
-        wp.op_connect(
-            &conn_params.db_name,
-            &conn_params.username,
-            &conn_params.password,
-            &conn_options,
-            &client_public,
-        )
-        .await?;
-        wp.parse_connect_response(
-            &conn_params.username,
-            &conn_params.password,
-            &conn_options,
-            &client_public,
-            &client_secret,
-        )
-        .await?;
+    pub fn connect(conn_string: &str) -> Pending<'static, Result<ConnectionAsync, Error>> {
+        Self::open(conn_string, false)
+    }
 
-        wp.op_attach(
-            &conn_params.db_name,
-            &conn_params.username,
-            &conn_params.password,
-            &conn_options["role"],
-        )
-        .await?;
-        let (db_handle, _, _) = wp.op_response().await?;
-        wp.db_handle = db_handle;
+    pub fn create_database(conn_string: &str) -> Pending<'static, Result<ConnectionAsync, Error>> {
+        Self::open(conn_string, true)
+    }
 
-        wp.op_transaction(true).await?;
-        let (trans_handle, _, _) = wp.op_response().await?;
-
-        Ok(ConnectionAsync {
-            wp: RefCell::new(wp),
-            trans_handle,
-            conn_params,
-            conn_options,
+    fn open(conn_string: &str, create: bool) -> Pending<'static, Result<ConnectionAsync, Error>> {
+        let target = ConnParams::from_url(conn_string);
+        Pending::new(async move {
+            let (params, options) = target?;
+            let limit = worker::abandon_limit(&options);
+            let open = worker::start(limit, move |life| {
+                Connection::open(params, options, create, |stream| life.publish(stream))
+            });
+            Ok(ConnectionAsync { handle: open.await?? })
         })
     }
 
-    pub async fn create_database(conn_string: &str) -> Result<ConnectionAsync, Error> {
-        let (conn_params, conn_options) = ConnParams::from_url(conn_string)?;
-        let mut wp = WireProtocolAsync::new(&conn_params, &conn_options).await?;
-        let (client_public, client_secret) = srp::get_client_seed();
-        wp.op_connect(
-            &conn_params.db_name,
-            &conn_params.username,
-            &conn_params.password,
-            &conn_options,
-            &client_public,
-        )
-        .await?;
-        wp.parse_connect_response(
-            &conn_params.username,
-            &conn_params.password,
-            &conn_options,
-            &client_public,
-            &client_secret,
-        )
-        .await?;
+    /// A conexao esta inutilizada? Quem a guarda (pool) a descarta.
+    pub fn is_broken(&self) -> bool {
+        self.handle.is_broken()
+    }
 
-        let page_size: u32 = conn_options["page_size"].parse().map_err(|_| {
-            crate::error::UrlError::InvalidValue("page_size".to_string(), conn_options["page_size"].clone())
-        })?;
-
-        wp.op_create(
-            &conn_params.db_name,
-            &conn_params.username,
-            &conn_params.password,
-            &conn_options["role"],
-            page_size,
-        )
-        .await?;
-        let (db_handle, _, _) = wp.op_response().await?;
-        wp.db_handle = db_handle;
-
-        wp.op_transaction(true).await?;
-        let (trans_handle, _, _) = wp.op_response().await?;
-
-        Ok(ConnectionAsync {
-            wp: RefCell::new(wp),
-            trans_handle,
-            conn_params,
-            conn_options,
+    /// Desfaz o que ficou aberto, desliga do servidor e espera a confirmacao.
+    pub fn close(self) -> Pending<'static, Result<(), Error>> {
+        Pending::new(async move {
+            let detach = self.handle.call(|worker| {
+                worker.reset();
+                worker.conn.detach()
+            });
+            detach.await?
         })
     }
 
-    pub(crate) async fn _execute_batch(
+    pub fn execute_batch(&mut self, query: &str) -> Pending<'_, Result<(), Error>> {
+        execute_batch(&self.handle, None, query)
+    }
+
+    pub fn execute<P: Params>(&mut self, query: &str, params: P) -> Pending<'_, Result<(), Error>> {
+        execute(&self.handle, None, query, params)
+    }
+
+    pub fn prepare(&mut self, query: &str) -> Pending<'_, Result<StatementAsync<'_>, Error>> {
+        prepare(&self.handle, None, true, query)
+    }
+
+    /// Prepare a statement without autocommit: `commit` ou `rollback` da conexao encerram.
+    pub fn prepare_no_autocommit(&mut self, query: &str) -> Pending<'_, Result<StatementAsync<'_>, Error>> {
+        prepare(&self.handle, None, false, query)
+    }
+
+    /// Confirma e encerra a transacao padrao, se ha uma aberta.
+    pub fn commit(&self) -> Pending<'_, Result<(), Error>> {
+        Pending::new(async move { self.handle.call(|worker| worker.conn.commit()).await? })
+    }
+
+    /// Desfaz e encerra a transacao padrao, se ha uma aberta.
+    pub fn rollback(&mut self) -> Pending<'_, Result<(), Error>> {
+        Pending::new(async move { self.handle.call(|worker| worker.conn.rollback()).await? })
+    }
+
+    /// Como [`Connection::hold_snapshot`].
+    pub fn hold_snapshot(&mut self) -> Pending<'_, Result<(), Error>> {
+        Pending::new(async move { self.handle.call(|worker| worker.conn.hold_snapshot()).await? })
+    }
+
+    pub fn transaction(&mut self) -> Pending<'_, Result<TransactionAsync<'_>, Error>> {
+        begin(&self.handle, |conn| conn._begin_trans())
+    }
+
+    pub fn transaction_with_options(
         &mut self,
-        query: &str,
-        trans_handle: i32,
-    ) -> Result<(), Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.op_exec_immediate(trans_handle, query).await?;
-        wp.op_response().await?;
-
-        // commit automatically
-        wp.op_commit_retaining(trans_handle).await?;
-        wp.op_response().await?;
-
-        Ok(())
+        options: TransactionOptions,
+    ) -> Pending<'_, Result<TransactionAsync<'_>, Error>> {
+        begin(&self.handle, move |conn| conn._begin_trans_with_options(&options))
     }
 
-    pub async fn execute_batch(&mut self, query: &str) -> Result<(), Error> {
-        self._execute_batch(query, self.trans_handle).await
+    /// Conexao sincrona ja aberta, com o prazo de abandono dado.
+    #[cfg(test)]
+    pub(crate) fn for_test(conn: Connection, limit: std::time::Duration) -> ConnectionAsync {
+        crate::tests_async::block_on(Self::start_for_test(limit, move || Ok(conn))).unwrap()
     }
 
-    pub(crate) async fn _execute<P: Params>(
-        &mut self,
-        query: &str,
-        params: P,
-        trans_handle: i32,
-    ) -> Result<(), Error> {
-        let mut stmt = {
-            let mut wp = self.wp.borrow_mut();
-            wp.op_allocate_statement().await?;
-
-            let mut stmt_handle = if (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
-                wp.lazy_response_count += 1;
-                -1
-            } else {
-                let (stmt_handle, _, _) = wp.op_response().await?;
-                stmt_handle
-            };
-
-            wp.op_prepare_statement(stmt_handle, trans_handle, query)
-                .await?;
-            if (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND && wp.lazy_response_count > 0 {
-                wp.lazy_response_count -= 1;
-                let (h, _, _) = wp.op_response().await?;
-                stmt_handle = h;
-            }
-            let (_, buf, _) = wp.op_response().await?;
-            let (stmt_type, xsqlda) = wp.parse_xsqlda(&buf, stmt_handle).await?;
-
-            StatementAsync::new(self, trans_handle, stmt_handle, stmt_type, xsqlda, true)
-        };
-
-        stmt.execute(params).await?;
-
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn start_for_test(
+        limit: std::time::Duration,
+        open: impl FnOnce() -> Result<Connection, Error> + Send + 'static,
+    ) -> Pending<'static, Result<ConnectionAsync, Error>> {
+        Pending::new(async move {
+            let open = worker::start(limit, move |life| {
+                let conn = open()?;
+                conn.with_stream(|stream| life.publish(stream));
+                Ok(conn)
+            });
+            Ok(ConnectionAsync { handle: open.await?? })
+        })
     }
 
-    pub async fn execute<P: Params>(&mut self, query: &str, params: P) -> Result<(), Error> {
-        self._execute(query, params, self.trans_handle).await
+    #[cfg(test)]
+    pub(crate) fn open_for_test(
+        conn_string: &str,
+        limit: std::time::Duration,
+    ) -> Pending<'static, Result<ConnectionAsync, Error>> {
+        let (params, options) = ConnParams::from_url(conn_string).unwrap();
+        Pending::new(async move {
+            let open = worker::start(limit, move |life| {
+                Connection::open(params, options, false, |stream| life.publish(stream))
+            });
+            Ok(ConnectionAsync { handle: open.await?? })
+        })
+    }
+}
+
+// Comuns a conexao (`trans` = `None`, autocommit) e a transacao explicita. Os parametros sao
+// convertidos aqui, antes de a future existir: ela nao guarda nada emprestado de quem chamou.
+
+fn execute_batch<'conn>(handle: &'conn Handle, trans: Option<u64>, query: &str) -> Pending<'conn, Result<(), Error>> {
+    let query = query.to_owned();
+    Pending::new(async move {
+        let run = handle.call(move |worker| worker.conn._execute_batch(&query, worker.transaction(trans)?));
+        run.await?
+    })
+}
+
+fn execute<'conn>(
+    handle: &'conn Handle,
+    trans: Option<u64>,
+    query: &str,
+    params: impl Params,
+) -> Pending<'conn, Result<(), Error>> {
+    let (query, params) = (query.to_owned(), params.__bind());
+    Pending::new(async move {
+        let params = params?;
+        let run = handle.call(move |worker| worker.conn._execute(&query, params, worker.transaction(trans)?));
+        run.await?
+    })
+}
+
+fn prepare<'conn>(
+    handle: &'conn Handle,
+    trans: Option<u64>,
+    autocommit: bool,
+    query: &str,
+) -> Pending<'conn, Result<StatementAsync<'conn>, Error>> {
+    let query = query.to_owned();
+    Pending::new(async move {
+        let prepared = handle.call_creating(
+            move |worker| {
+                let state = worker.conn.prepare_state(&query, worker.transaction(trans)?, autocommit)?;
+                let xsqlda = state.xsqlda.clone();
+                Ok::<_, Error>((worker.keep_statement(state), xsqlda))
+            },
+            |prepared, worker| {
+                if let Ok((id, _)) = prepared {
+                    worker.drop_statement(id);
+                }
+            },
+        );
+        let (id, xsqlda) = prepared.await??;
+        Ok(StatementAsync { handle, id, xsqlda, last_affected: Some(0) })
+    })
+}
+
+fn begin<'conn>(
+    handle: &'conn Handle,
+    begin: impl FnOnce(&mut Connection) -> Result<i32, Error> + Send + 'static,
+) -> Pending<'conn, Result<TransactionAsync<'conn>, Error>> {
+    Pending::new(async move {
+        let started = handle.call_creating(
+            move |worker| worker.begin(begin),
+            |started, worker| {
+                if let Ok(id) = started {
+                    worker.drop_transaction(id);
+                }
+            },
+        );
+        let id = started.await??;
+        Ok(TransactionAsync { handle, id, finished: false, conn: PhantomData })
+    })
+}
+
+/// Statement preparado numa [`ConnectionAsync`]. Soltar volta na hora; o servidor o solta antes do
+/// proximo comando.
+pub struct StatementAsync<'conn> {
+    handle: &'conn Handle,
+    id: u64,
+    xsqlda: Arc<Vec<XSQLVar>>,
+    last_affected: Option<usize>,
+}
+
+impl StatementAsync<'_> {
+    /// Roda `operation` na thread e traz junto a contagem de linhas.
+    fn run<'a, T: Send + 'static>(
+        &'a mut self,
+        operation: impl FnOnce(&Connection, &mut StatementState) -> T + Send + 'static,
+    ) -> Pending<'a, Result<T, Error>> {
+        Pending::new(async move {
+            let id = self.id;
+            self.last_affected = None;
+            let run = self.handle.call(move |worker| {
+                let (conn, state) = worker.statement(id);
+                (operation(conn, state), state.last_affected)
+            });
+            let (result, affected) = run.await?;
+            self.last_affected = affected;
+            Ok(result)
+        })
     }
 
-    pub(crate) async fn _commit(&self, trans_handle: i32) -> Result<(), Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.op_commit_retaining(trans_handle).await?;
-        wp.op_response().await?;
-        Ok(())
+    /// Largada no meio, a leitura para no fim do lote de linhas que ja estava a caminho.
+    pub fn query<P: Params>(&mut self, params: P) -> Pending<'_, Result<Rows, Error>> {
+        let params = params.__bind();
+        let run = self.run(move |conn, state| state.query(conn, params));
+        Pending::new(async move { run.await? })
     }
 
-    pub async fn commit(&self) -> Result<(), Error> {
-        self._commit(self.trans_handle).await
+    pub fn execute<P: Params>(&mut self, params: P) -> Pending<'_, Result<(), Error>> {
+        let query = self.query(params);
+        Pending::new(async move { query.await.map(|_| ()) })
     }
 
-    pub(crate) async fn _begin_trans(&mut self) -> Result<i32, Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.op_transaction(false).await?;
-        let (trans_handle, _, _) = wp.op_response().await?;
-        Ok(trans_handle)
+    /// Como `query`, com cada linha passada por `f`. A future e `Send` quando `f` e.
+    pub fn query_map<T, P, F>(&mut self, params: P, f: F) -> QueryMap<'_, F>
+    where
+        P: Params,
+        F: FnMut(&Row) -> Result<T, Error>,
+    {
+        QueryMap { query: self.query(params), map: Some(f) }
     }
 
-    pub(crate) async fn _rollback(&mut self, trans_handle: i32) -> Result<(), Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.op_rollback_retaining(trans_handle).await?;
-        wp.op_response().await?;
-        Ok(())
+    /// Como [`Statement::query_each`](super::Statement::query_each). `each` roda na thread da
+    /// conexao, nao na do runtime; se a future for largada, para de ser chamada e, com autocommit, a
+    /// transacao e desfeita.
+    pub fn query_each<P, F>(&mut self, params: P, each: F) -> Pending<'_, Result<QueryEnd, Error>>
+    where
+        P: Params,
+        F: FnMut(&Row) -> Result<ControlFlow<()>, Error> + Send + 'static,
+    {
+        let params = params.__bind();
+        let run = self.run(move |conn, state| state.query_each(conn, params, each));
+        Pending::new(async move { run.await? })
     }
 
-    pub async fn rollback(&mut self) -> Result<(), Error> {
-        self._rollback(self.trans_handle).await
+    /// Como [`Statement::execute_many`](super::Statement::execute_many). As linhas sao convertidas
+    /// nesta chamada, antes do `.await`.
+    pub fn execute_many<I>(&mut self, rows: I) -> Pending<'_, Result<BatchSummary, BatchError>>
+    where
+        I: IntoIterator,
+        I::Item: Params,
+    {
+        let rows = ParamRows::collect(rows);
+        let count = rows.as_ref().map_or(0, ParamRows::len);
+        let run = self.run(move |conn, state| state.execute_many(conn, rows));
+        Pending::new(async move {
+            run.await.unwrap_or_else(|error| {
+                Err(BatchError {
+                    phase: BatchPhase::Execute,
+                    row: None,
+                    error,
+                    cleanup_error: None,
+                    affected: Vec::new(),
+                    unknown: Some(0..count),
+                    transaction: BatchTransaction::Unknown,
+                })
+            })
+        })
     }
 
-    pub async fn _prepare(
-        &mut self,
-        query: &str,
-        trans_handle: i32,
-    ) -> Result<StatementAsync<'_>, Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.op_allocate_statement().await?;
-
-        let mut stmt_handle = if (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
-            wp.lazy_response_count += 1;
-            -1
-        } else {
-            let (stmt_handle, _, _) = wp.op_response().await?;
-            stmt_handle
-        };
-
-        wp.op_prepare_statement(stmt_handle, trans_handle, query)
-            .await?;
-        if (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND && wp.lazy_response_count > 0 {
-            wp.lazy_response_count -= 1;
-            let (h, _, _) = wp.op_response().await?;
-            stmt_handle = h;
-        }
-        let (_, _, buf) = wp.op_response().await?;
-        let (stmt_type, xsqlda) = wp.parse_xsqlda(&buf, stmt_handle).await?;
-
-        Ok(StatementAsync::new(
-            self,
-            trans_handle,
-            stmt_handle,
-            stmt_type,
-            xsqlda,
-            true, // autocommit is true
-        ))
+    pub fn column_count(&self) -> usize {
+        self.xsqlda.len()
     }
 
-    pub async fn prepare(&mut self, query: &str) -> Result<StatementAsync<'_>, Error> {
-        self._prepare(query, self.trans_handle).await
+    pub fn column_names(&self) -> Vec<&str> {
+        column_names(&self.xsqlda)
     }
 
-    pub async fn transaction(&mut self) -> Result<TransactionAsync<'_>, Error> {
-        TransactionAsync::new(self).await
+    /// Get column metadata for all columns (DB-API 2.0 style description).
+    pub fn description(&self) -> Vec<ColumnInfo> {
+        describe_columns(&self.xsqlda)
     }
 
-    // methods for Statement
-
-    pub(crate) async fn _execute_statement(
-        &self,
-        trans_handle: i32,
-        stmt_handle: i32,
-        _stmt_type: u32,
-        params: &[(Vec<u8>, Vec<u8>, bool)],
-    ) -> Result<usize, Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.op_execute(stmt_handle, trans_handle, params).await?;
-        wp.op_response().await?;
-        // Skip rowcount for all statement types — saves 1 network round-trip per statement.
-        Ok(0)
+    pub fn column_metadata(&self, col: usize) -> Option<ColumnMetadata<'_>> {
+        column_metadata(&self.xsqlda, col)
     }
 
-    /// Pipeline execute+fetch: sends both ops before reading any response.
-    pub(crate) async fn _execute_and_fetch(
-        &self,
-        trans_handle: i32,
-        stmt_handle: i32,
-        params: &[(Vec<u8>, Vec<u8>, bool)],
-        blr: &Vec<u8>,
-        xsqlda: &[XSQLVar],
-    ) -> Result<(Vec<Vec<CellValue>>, bool), Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.op_execute(stmt_handle, trans_handle, params).await?;
-        wp.op_fetch(stmt_handle, blr).await?;
-        wp.op_response().await?;
-        wp.op_fetch_response(xsqlda).await
+    /// Linhas afetadas pela ultima execucao, 0 se o servidor nao informou.
+    pub fn rowcount(&self) -> usize {
+        self.last_affected.unwrap_or(0)
     }
 
-    pub(crate) async fn _fetch(
-        &self,
-        stmt_handle: i32,
-        blr: &Vec<u8>,
-        xsqlda: &[XSQLVar],
-    ) -> Result<(Vec<Vec<CellValue>>, bool), Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.op_fetch(stmt_handle, &blr).await?;
-        wp.op_fetch_response(xsqlda).await
+    /// Linhas afetadas pela ultima execucao; `None` = desconhecida (nao informada, ou a future foi
+    /// largada).
+    pub fn affected_rows(&self) -> Option<usize> {
+        self.last_affected
+    }
+}
+
+impl Drop for StatementAsync<'_> {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.handle.later(move |worker| worker.drop_statement(id));
+    }
+}
+
+/// Resposta de [`StatementAsync::query_map`].
+#[must_use = "nada acontece sem `.await`"]
+pub struct QueryMap<'conn, F> {
+    query: Pending<'conn, Result<Rows, Error>>,
+    map: Option<F>,
+}
+
+// `map` nunca e fixada na memoria: so sai daqui inteira.
+impl<F> Unpin for QueryMap<'_, F> {}
+
+impl<T, F> Future for QueryMap<'_, F>
+where
+    F: FnMut(&Row) -> Result<T, Error>,
+{
+    type Output = Result<MappedRows<F>, Error>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let rows = std::task::ready!(Pin::new(&mut self.query).poll(context));
+        let map = self.map.take().expect("future usada depois de terminar");
+        Poll::Ready(rows.map(|rows| rows.mapped(map)))
+    }
+}
+
+/// Transacao explicita numa [`ConnectionAsync`]. Solta sem `commit` nem `rollback`, e desfeita antes
+/// do proximo comando da conexao.
+pub struct TransactionAsync<'conn> {
+    handle: &'conn Handle,
+    id: u64,
+    finished: bool,
+    conn: PhantomData<&'conn mut ConnectionAsync>,
+}
+
+impl TransactionAsync<'_> {
+    pub fn new(conn: &mut ConnectionAsync) -> Pending<'_, Result<TransactionAsync<'_>, Error>> {
+        conn.transaction()
     }
 
-    pub(crate) async fn _get_blob_segments(
-        &self,
-        blob_id: &Vec<u8>,
-        trans_handle: i32,
-    ) -> Result<Vec<u8>, Error> {
-        let mut wp = self.wp.borrow_mut();
-        wp.get_blob_segments(blob_id, trans_handle).await
+    pub fn execute_batch(&mut self, query: &str) -> Pending<'_, Result<(), Error>> {
+        execute_batch(self.handle, Some(self.id), query)
     }
 
-    pub(crate) async fn _free_statement(&self, stmt_handle: i32, drop_type: i32) -> () {
-        let mut wp = self.wp.borrow_mut();
-        // Limpeza em Drop: falha de I/O nao pode virar panic (o canal ja fica marcado).
-        if wp.op_free_statement(stmt_handle, drop_type).await.is_err() {
-            return;
-        }
-        if (wp.accept_type & PTYPE_MASK) == PTYPE_LAZY_SEND {
-            wp.lazy_response_count += 1;
-        } else {
-            let _ = wp.op_response().await;
-        }
+    pub fn execute<P: Params>(&mut self, query: &str, params: P) -> Pending<'_, Result<(), Error>> {
+        execute(self.handle, Some(self.id), query, params)
     }
 
-    // methods for Transaction
-    pub(crate) async fn drop_transaction(&self, trans_handle: i32) -> () {
-        let mut wp = self.wp.borrow_mut();
-        if wp.op_rollback(trans_handle).await.is_ok() {
-            let _ = wp.op_response().await;
+    pub fn prepare(&mut self, query: &str) -> Pending<'_, Result<StatementAsync<'_>, Error>> {
+        prepare(self.handle, Some(self.id), false, query)
+    }
+
+    pub fn commit(&mut self) -> Pending<'_, Result<(), Error>> {
+        self.end(true)
+    }
+
+    pub fn rollback(&mut self) -> Pending<'_, Result<(), Error>> {
+        self.end(false)
+    }
+
+    fn end(&mut self, commit: bool) -> Pending<'_, Result<(), Error>> {
+        Pending::new(async move {
+            let id = self.id;
+            self.handle.call(move |worker| worker.end_transaction(id, commit)).await??;
+            self.finished = true;
+            Ok(())
+        })
+    }
+}
+
+impl Drop for TransactionAsync<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let id = self.id;
+            self.handle.later(move |worker| worker.drop_transaction(id));
         }
     }
 }

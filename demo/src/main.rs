@@ -849,8 +849,38 @@ fn demo_12_async(conn_url: &str, results: &mut TestResults) {
                     Ok(_) => results.pass("Async commit"),
                     Err(e) => results.fail("Async commit", &format!("{:?}", e)),
                 }
+
+                match conn.close().await {
+                    Ok(_) => results.pass("Async close"),
+                    Err(e) => results.fail("Async close", &format!("{:?}", e)),
+                }
             }
             Err(e) => results.fail("Async connect", &format!("{:?}", e)),
         }
+
+        // Pool: oito tarefas, duas conexoes
+        let options = firebirust::PoolOptions::new().max_size(2);
+        let pool = match firebirust::ConnectionPoolAsync::new(&url, options).await {
+            Ok(pool) => pool,
+            Err(e) => return results.fail("Async pool", &format!("{:?}", e)),
+        };
+        let tasks: Vec<_> = (0..8)
+            .map(|n: i32| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let mut conn = pool.get().await?;
+                    let mut stmt = conn.prepare("SELECT CAST(? AS INTEGER) FROM RDB$DATABASE").await?;
+                    let row = stmt.query((n,)).await?.next();
+                    Ok::<_, firebirust::Error>(row.and_then(|r| r.get::<i32>(0).ok()) == Some(n))
+                })
+            })
+            .collect();
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(true) => {}
+                other => return results.fail("Async pool", &format!("{:?}", other)),
+            }
+        }
+        results.pass("Async pool");
     });
 }

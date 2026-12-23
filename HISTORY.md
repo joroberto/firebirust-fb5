@@ -15,6 +15,22 @@
 - `&[Param]` is accepted as the list of parameters, with any number of columns.
 - `Error` implements `Display` and `std::error::Error`: `?` works in functions that return `Box<dyn Error>`.
 - Negative numbers in server messages keep their sign (`SQL error code = -204`, it was 4294967092).
+- Server messages end each line with a line break (it was a backslash and an `n`) and an argument that contains `@1` or
+  `@2` is shown as it is.
+- `String`, `Vec<u8>`, references and `Option` (`None` is NULL) are accepted as parameters.
+- `ConnectionPool`: `acquire_timeout(u64::MAX)` waits instead of panicking, and discarding old connections no longer
+  holds up the other threads.
+
+### Async, rewritten
+`ConnectionAsync`, `StatementAsync` and `TransactionAsync` were a second copy of the protocol, tied to `async-std` and
+without the fixes of the synchronous one. They now run the synchronous code in one thread per connection, work on any
+runtime, and the `async-std` dependency is gone. Existing code compiles unchanged. What changes:
+- Dropping a future halfway no longer corrupts the connection, and nothing is left open in the server.
+- New: `query_each`, `execute_many`, `transaction_with_options`, `prepare_no_autocommit`, `hold_snapshot`,
+  `affected_rows`, `is_broken`, `close`, and the pool `ConnectionPoolAsync`.
+- Dropping a connection returns at once; its thread disconnects by itself.
+- The only `unsafe` is a call to `CancelIoEx` on Windows, where closing a socket does not wake up a read in progress.
+- `ToSqlParam` now requires `Sync`; it only affects who implements it for a type that is not.
 
 ### Performance (same results, same API)
 - Protocols 18 and 19: BLOBs of up to about 64 KB come with the row. New option `max_protocol` (13 to 19).

@@ -12,7 +12,7 @@ This is a fork of [firebirust](https://github.com/nakagami/firebirust) with addi
 - POST_EVENT notifications
 - Connection pooling
 - Transaction isolation levels including ReadConsistency (Firebird 4+)
-- Async/await support
+- Async/await on any runtime (tokio, async-std, smol or none), with its own pool
 
 ## Supported Firebird Versions
 
@@ -110,7 +110,7 @@ println!("{:?}", summary.affected);   // [Some(1), Some(1), Some(1)]
 - It stops at the first refused row. `BatchError` tells the `phase`, the `row`, the counts of the rows before it, which
   rows may or may not have run (`unknown`) and what happened to the `transaction`: `RolledBack` (safe to repeat),
   `LeftToCaller` or `Unknown` (the connection was lost: check the database before repeating).
-- Rows are tuples of up to 11 values, or `&[Param]` with any number of them. They are all converted in memory before the
+- Rows are tuples of up to 16 values, or `&[Param]` with any number of them. They are all converted in memory before the
   first one is sent: for millions, call it in parts inside a transaction.
 
 ### Execute SQL
@@ -138,6 +138,10 @@ conn.execute(
 
 conn.commit().unwrap();
 ```
+
+Parameters can be numbers, `bool`, dates, `Decimal`, `&str`, `String`, `&[u8]`, `Vec<u8>`, references to any of them,
+and `Option` (`None` is NULL). With more than 16 of them, or a list built at run time, pass `&[Param]` or
+`&[&dyn ToSqlParam]`.
 
 ### Query and Fetch Results
 
@@ -277,14 +281,13 @@ trans.commit().unwrap();
 
 ```rust
 use firebirust::{ConnectionPool, PoolOptions};
-use std::time::Duration;
 
 let options = PoolOptions {
     min_size: 2,
     max_size: 10,
-    connection_lifetime: 3600, // 1 hour (0 = infinite)
+    connection_lifetime: 3600, // 1 hour, in seconds (0 = infinite)
     validate: true,
-    acquire_timeout: Duration::from_secs(30),
+    acquire_timeout: 30, // seconds
 };
 
 let pool = ConnectionPool::new(
@@ -354,12 +357,56 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
         "firebird://SYSDBA:masterkey@localhost/database.fdb"
     ).await?;
 
-    conn.execute("INSERT INTO test (id) VALUES (?)", (1,)).await?;
-    conn.commit().await?;
+    conn.execute("INSERT INTO test (id) VALUES (?)", (1,)).await?; // autocommit
 
+    let mut stmt = conn.prepare("SELECT id FROM test WHERE id > ?").await?;
+    for row in stmt.query((0,)).await? {
+        println!("{}", row.get::<i32>(0)?);
+    }
+    drop(stmt);
+
+    let mut trans = conn.transaction().await?;
+    trans.execute("DELETE FROM test WHERE id = ?", (1,)).await?;
+    trans.commit().await?;
+    drop(trans);
+
+    conn.close().await?; // optional: waits for the server to confirm
     Ok(())
 }
 ```
+
+`ConnectionAsync`, `StatementAsync` and `TransactionAsync` have the same methods as the synchronous ones, including
+`query_each` and `execute_many`, and run the same code. Each connection has one thread of its own that talks to the
+server; the thread of the runtime never touches the network. No runtime is required: tokio, async-std, smol and a
+hand-written `block_on` all work. The futures are `Send`, also with `&[&dyn ToSqlParam]`.
+
+Dropping a future halfway (a `tokio::time::timeout`, a `select!`) is safe:
+
+- The connection is ready for the next command. Statements and transactions nobody received are released first.
+- A command already sent may have been carried out. If it matters, use a transaction: dropping it without `commit` rolls
+  back. After an abandoned `commit`, check the database.
+- If the server does not answer, the abandoned operation is cut after `socket_timeout` seconds (30 without that option)
+  and the connection becomes `is_broken()`. An operation someone is still waiting for is never cut by this.
+
+### Async pool
+
+```rust
+use firebirust::{ConnectionPoolAsync, PoolOptions};
+
+let options = PoolOptions::new().max_size(20).acquire_timeout(5);
+let pool = ConnectionPoolAsync::new("firebird://SYSDBA:masterkey@localhost/database.fdb", options).await?;
+
+let task = tokio::spawn({
+    let pool = pool.clone();
+    async move {
+        let mut conn = pool.get().await?; // Error::PoolTimeout after 5 seconds
+        conn.execute("INSERT INTO test (id) VALUES (?)", (1,)).await
+    } // the connection goes back to the pool here
+});
+```
+
+Waiting is first come, first served, and does not block the runtime. Whatever was left open in a returned connection is
+rolled back before anyone else gets it; if the server does not confirm, the connection is discarded.
 
 ## Column Metadata (Statement Description)
 

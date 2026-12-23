@@ -32,8 +32,12 @@ impl TestDb {
         Some(TestDb { url })
     }
 
+    pub(crate) fn url(&self, options: &str) -> String {
+        format!("{}?{options}", self.url)
+    }
+
     pub(crate) fn connect(&self, options: &str) -> Connection {
-        Connection::connect(&format!("{}?{options}", self.url)).expect("conectar no banco de teste")
+        Connection::connect(&self.url(options)).expect("conectar no banco de teste")
     }
 }
 

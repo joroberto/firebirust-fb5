@@ -24,11 +24,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::conn_params::ConnParams;
 use super::error::Error;
 use super::params::Params;
-use super::statement::{BatchEnd, DSQL_CLOSE, Statement};
+use super::statement::{BatchEnd, BoundParam, DSQL_CLOSE, Statement, StatementState};
 use super::transaction::*;
 use super::wireprotocol::*;
 use super::xsqlvar::XSQLVar;
@@ -45,54 +47,33 @@ pub struct Connection {
     dirty: std::cell::Cell<bool>,
     /// A transacao padrao e um snapshot mantido (`hold_snapshot`): o autocommit nao a encerra.
     held: std::cell::Cell<bool>,
+    /// Ligado pela versao assincrona quando largam a operacao em curso.
+    pub(crate) interrupted: Arc<AtomicBool>,
     conn_params: ConnParams,
     conn_options: HashMap<String, String>,
 }
 
 impl Connection {
     pub fn connect(conn_string: &str) -> Result<Connection, Error> {
-        let (mut conn_params, conn_options) = ConnParams::from_url(conn_string)?;
-        let mut wp = WireProtocol::new(&conn_params, &conn_options)?;
-        let (client_public, client_secret) = srp::get_client_seed();
-        wp.op_connect(
-            &conn_params.db_name,
-            &conn_params.username,
-            &conn_params.password,
-            &conn_options,
-            &client_public,
-        )?;
-        wp.parse_connect_response(
-            &conn_params.username,
-            &conn_params.password,
-            &conn_options,
-            &client_public,
-            &client_secret,
-        )?;
-
-        wp.op_attach(
-            &conn_params.db_name,
-            &conn_params.username,
-            &conn_params.password,
-            &conn_options["role"],
-        )?;
-        let (db_handle, _, _) = wp.op_response()?;
-        wp.db_handle = db_handle;
-        // A senha so serve ate aqui; a Connection nao a usa de novo.
-        utils::wipe_string(&mut conn_params.password);
-
-        Ok(Connection {
-            wp: RefCell::new(wp),
-            trans_handle: std::cell::Cell::new(-1),
-            dirty: std::cell::Cell::new(false),
-            held: std::cell::Cell::new(false),
-            conn_params,
-            conn_options,
-        })
+        let (conn_params, conn_options) = ConnParams::from_url(conn_string)?;
+        Self::open(conn_params, conn_options, false, |_| ())
     }
 
     pub fn create_database(conn_string: &str) -> Result<Connection, Error> {
         let (conn_params, conn_options) = ConnParams::from_url(conn_string)?;
+        Self::open(conn_params, conn_options, true, |_| ())
+    }
+
+    /// Liga ao banco (ou o cria). `connected` recebe o socket assim que o TCP abre, antes da
+    /// autenticacao: quem o guarda consegue interromper o resto.
+    pub(crate) fn open(
+        mut conn_params: ConnParams,
+        conn_options: HashMap<String, String>,
+        create: bool,
+        connected: impl FnOnce(&std::net::TcpStream),
+    ) -> Result<Connection, Error> {
         let mut wp = WireProtocol::new(&conn_params, &conn_options)?;
+        connected(wp.stream());
         let (client_public, client_secret) = srp::get_client_seed();
         wp.op_connect(
             &conn_params.db_name,
@@ -109,29 +90,42 @@ impl Connection {
             &client_secret,
         )?;
 
-        // Ja validado em ConnParams::from_url; sem unwrap mesmo assim.
-        let page_size: u32 = conn_options["page_size"].parse().map_err(|_| {
-            crate::error::UrlError::InvalidValue("page_size".to_string(), conn_options["page_size"].clone())
-        })?;
-
-        wp.op_create(
-            &conn_params.db_name,
-            &conn_params.username,
-            &conn_params.password,
-            &conn_options["role"],
-            page_size,
-        )?;
+        let ConnParams { db_name, username, password, .. } = &conn_params;
+        if create {
+            // Ja validado em ConnParams::from_url; sem unwrap mesmo assim.
+            let page_size: u32 = conn_options["page_size"].parse().map_err(|_| {
+                crate::error::UrlError::InvalidValue("page_size".to_string(), conn_options["page_size"].clone())
+            })?;
+            wp.op_create(db_name, username, password, &conn_options["role"], page_size)?;
+        } else {
+            wp.op_attach(db_name, username, password, &conn_options["role"])?;
+        }
         let (db_handle, _, _) = wp.op_response()?;
         wp.db_handle = db_handle;
+        // A senha so serve ate aqui; a Connection nao a usa de novo.
+        utils::wipe_string(&mut conn_params.password);
+        Ok(Self::assemble(wp, conn_params, conn_options))
+    }
 
-        Ok(Connection {
+    fn assemble(wp: WireProtocol, conn_params: ConnParams, conn_options: HashMap<String, String>) -> Connection {
+        Connection {
             wp: RefCell::new(wp),
             trans_handle: std::cell::Cell::new(-1),
             dirty: std::cell::Cell::new(false),
             held: std::cell::Cell::new(false),
+            interrupted: Arc::default(),
             conn_params,
             conn_options,
-        })
+        }
+    }
+
+    /// Quem pediu a operacao em curso desistiu dela? Conferido entre lotes e entre linhas, nunca no
+    /// meio de uma resposta.
+    pub(crate) fn check_interrupt(&self) -> Result<(), Error> {
+        if self.interrupted.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "operacao abandonada").into());
+        }
+        Ok(())
     }
 
     /// Transacao padrao, aberta agora se ainda nao ha (READ COMMITTED + REC_VERSION).
@@ -193,7 +187,9 @@ impl Connection {
         if self.wp.borrow().channel_failed() {
             return;
         }
+        self.wp.borrow_mut().begin_leftovers();
         let _ = self.end_default(false);
+        self.wp.borrow_mut().end_cleanup();
     }
 
     /// Ao devolver ao pool: o que sobrou na transacao padrao e abandonado (rollback).
@@ -220,14 +216,7 @@ impl Connection {
         conn_params: ConnParams,
         conn_options: HashMap<String, String>,
     ) -> Connection {
-        Connection {
-            wp: RefCell::new(wire),
-            trans_handle: std::cell::Cell::new(-1),
-            dirty: std::cell::Cell::new(false),
-            held: std::cell::Cell::new(false),
-            conn_params,
-            conn_options,
-        }
+        Self::assemble(wire, conn_params, conn_options)
     }
 
     #[cfg(test)]
@@ -266,7 +255,7 @@ impl Connection {
 
     /// `trans`: `Some(handle)` = transacao explicita (nunca confirmada aqui); `None` = a padrao
     /// da conexao, confirmada e encerrada ao fim (autocommit).
-    pub(crate) fn _execute_batch(&mut self, query: &str, trans: Option<i32>) -> Result<(), Error> {
+    pub(crate) fn _execute_batch(&self, query: &str, trans: Option<i32>) -> Result<(), Error> {
         let handle = match trans {
             Some(h) => h,
             None => self.default_trans()?,
@@ -292,31 +281,12 @@ impl Connection {
         self._execute_batch(query, None)
     }
 
-    pub(crate) fn _execute<P: Params>(
-        &mut self,
-        query: &str,
-        params: P,
-        trans: Option<i32>,
-    ) -> Result<(), Error> {
-        let trans_handle = match trans {
-            Some(h) => h,
-            None => self.default_trans()?,
-        };
-        let (stmt_handle, stmt_type, xsqlda) = match self.prepare_wire(query, trans_handle) {
-            Ok(parts) => parts,
-            Err(e) => {
-                if trans.is_none() {
-                    self.release_default_if_clean();
-                }
-                return Err(e);
-            }
-        };
-        let rows = self.rows_per_fetch(query);
-        // Dentro de transacao explicita nunca confirma sozinho; na padrao, autocommit.
-        let mut stmt = Statement::new(self, trans, stmt_handle, stmt_type, xsqlda, trans.is_none(), rows);
-        stmt.execute(params)?;
-
-        Ok(())
+    /// Dentro de transacao explicita nunca confirma sozinho; na padrao, autocommit.
+    pub(crate) fn _execute(&self, query: &str, params: Vec<BoundParam>, trans: Option<i32>) -> Result<(), Error> {
+        let mut state = self.prepare_state(query, trans, trans.is_none())?;
+        let result = state.query(self, Ok(params));
+        state.release(self);
+        result.map(|_| ())
     }
 
     /// Linhas por pedido. O servidor le por conta propria mais um lote do mesmo tamanho depois de
@@ -372,7 +342,7 @@ impl Connection {
     }
 
     pub fn execute<P: Params>(&mut self, query: &str, params: P) -> Result<(), Error> {
-        self._execute(query, params, None)
+        self._execute(query, params.__bind()?, None)
     }
 
     /// Commit and finalize the transaction (for Transaction struct)
@@ -415,30 +385,29 @@ impl Connection {
         self.end_default(false)
     }
 
-    pub fn _prepare(&mut self, query: &str, trans: Option<i32>, autocommit: bool) -> Result<Statement<'_>, Error> {
+    pub(crate) fn prepare_state(&self, query: &str, trans: Option<i32>, autocommit: bool) -> Result<StatementState, Error> {
         let trans_handle = match trans {
             Some(h) => h,
             None => self.default_trans()?,
         };
-        let (stmt_handle, stmt_type, xsqlda) = match self.prepare_wire(query, trans_handle) {
-            Ok(parts) => parts,
+        match self.prepare_wire(query, trans_handle) {
+            Ok((stmt_handle, stmt_type, xsqlda)) => {
+                let rows = self.rows_per_fetch(query);
+                Ok(StatementState::new(trans, stmt_handle, stmt_type, xsqlda, autocommit, rows))
+            }
             Err(e) => {
                 // Prepare que falha nao deixa a transacao padrao aberta.
                 if trans.is_none() {
                     self.release_default_if_clean();
                 }
-                return Err(e);
+                Err(e)
             }
-        };
-        Ok(Statement::new(
-            self,
-            trans,
-            stmt_handle,
-            stmt_type,
-            xsqlda,
-            autocommit,
-            self.rows_per_fetch(query),
-        ))
+        }
+    }
+
+    pub fn _prepare(&mut self, query: &str, trans: Option<i32>, autocommit: bool) -> Result<Statement<'_>, Error> {
+        let state = self.prepare_state(query, trans, autocommit)?;
+        Ok(Statement::new(self, state))
     }
 
     pub fn prepare(&mut self, query: &str) -> Result<Statement<'_>, Error> {
@@ -540,11 +509,6 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn test_add_lazy_response(&self) {
         self.wp.borrow_mut().lazy_response_count += 1;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_break(&self) {
-        self.wp.borrow_mut().mark_channel_failed();
     }
 
     /// A conexao esta inutilizada (falha de I/O ou de protocolo)? Quem a guarda (pool) a descarta.
@@ -674,18 +638,37 @@ impl Connection {
     }
 
     // methods for Transaction
-    pub(crate) fn drop_transaction(&self, trans_handle: i32) -> () {
+    /// `true` = o servidor confirmou o rollback.
+    pub(crate) fn drop_transaction(&self, trans_handle: i32) -> bool {
         let mut wp = self.wp.borrow_mut();
         // Canal que ja falhou: nada a enviar nem a esperar (antes: mais um prazo inteiro).
         if wp.channel_failed() {
-            return;
+            return false;
         }
         wp.begin_cleanup();
         // Silently ignore errors during cleanup - Drop implementations should never panic
-        if let Ok(()) = wp.op_rollback(trans_handle) {
-            let _ = wp.op_response_end();
-        }
+        let ended = wp.op_rollback(trans_handle).and_then(|_| wp.op_response_end()).is_ok();
         wp.end_cleanup();
+        ended
+    }
+
+    /// Desliga do servidor e espera a resposta. A conexao acaba aqui, com ou sem ela.
+    pub(crate) fn detach(&self) -> Result<(), Error> {
+        let mut wp = self.wp.borrow_mut();
+        wp.begin_leftovers();
+        let answer = wp.op_detach().and_then(|_| wp.op_response().map(|_| ()));
+        wp.mark_channel_failed();
+        answer
+    }
+
+    /// Nada mais e enviado por esta conexao: ao solta-la o socket so fecha.
+    pub(crate) fn mark_broken(&self) {
+        self.wp.borrow_mut().mark_channel_failed();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stream(&self, use_it: impl FnOnce(&std::net::TcpStream)) {
+        use_it(self.wp.borrow().stream());
     }
 
     // ===== Event Methods (POST_EVENT support) =====
@@ -722,6 +705,14 @@ pub(crate) mod tests_tx {
     use super::*;
     use crate::wireprotocol::fluxo_de_fio::{gds_error, response, response_buf, wire};
     use std::time::{Duration, Instant};
+
+    /// Conexao com um servidor que nunca responde a nada.
+    pub(crate) fn mute_connection() -> Connection {
+        let mut wp = crate::wireprotocol::fluxo_de_fio::mute_wire(Vec::new(), 5);
+        wp.protocol_version = 13;
+        let (params, options) = ConnParams::from_url("firebird://u:p@h/db").unwrap();
+        Connection::for_test(wp, params, options)
+    }
 
     pub(crate) fn connection(bytes: Vec<u8>) -> Connection {
         let (params, options) = ConnParams::from_url("firebird://u:p@127.0.0.1:1/db").unwrap();
@@ -836,7 +827,7 @@ pub(crate) mod tests_tx {
     }
 
     /// Describe de um statement com uma coluna de saida `(tipo, tamanho)`.
-    fn describe_one_column(stmt_type: u32, sqltype: u32, sqllen: u32) -> Vec<u8> {
+    pub(crate) fn describe_one_column(stmt_type: u32, sqltype: u32, sqllen: u32) -> Vec<u8> {
         let mut v = info_item(ISC_INFO_SQL_STMT_TYPE, &stmt_type.to_le_bytes());
         v.push(ISC_INFO_SQL_SELECT);
         v.extend(info_item(ISC_INFO_SQL_DESCRIBE_VARS, &1u32.to_le_bytes()));
