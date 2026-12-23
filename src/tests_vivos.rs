@@ -6,6 +6,7 @@
 use crate::wireprotocol::{NEWEST_PROTOCOL, OLDEST_PROTOCOL};
 use crate::{Connection, Error, PFLAG_COMPRESS};
 use std::env;
+use std::ops::ControlFlow::{Break, Continue};
 use std::thread;
 
 pub(crate) struct TestDb {
@@ -62,7 +63,7 @@ fn vivo_blobs_of_every_size_in_every_protocol() {
     let Some(db) = TestDb::new("blobs") else { return };
     let mut conn = db.connect("");
     conn.execute_batch("CREATE TABLE T (ID INTEGER NOT NULL PRIMARY KEY, B BLOB SUB_TYPE BINARY)").unwrap();
-    let sizes = [0, 1, 8190, 31_999, 32_000, 32_001, 65_530, 65_531, 65_532, 65_533, 65_535, 65_536, 256_000, 256_001, 1_000_000];
+    let sizes = [0, 1, 8190, 31_999, 32_000, 32_001, 32_765, 32_766, 32_767, 32_768, 65_530, 65_531, 65_532, 65_533, 65_535, 65_536, 256_000, 256_001, 1_000_000];
     for (id, size) in sizes.iter().enumerate() {
         conn.execute("INSERT INTO T (ID, B) VALUES (?, ?)", (id as i32, &content(*size)[..])).unwrap();
     }
@@ -112,6 +113,86 @@ fn vivo_blobs_of_every_size_in_every_protocol() {
             }
         }
     });
+}
+
+/// `query_each` contra o servidor: conteudo igual ao do `query` em volta do tamanho do lote, parada
+/// no meio, erro no 2o lote, erro da funcao e comando que grava. O statement serve de novo depois
+/// de cada caso.
+#[test]
+fn vivo_query_each_matches_query_and_leaves_nothing_open() {
+    let Some(db) = TestDb::new("cada_linha") else { return };
+    let mut conn = db.connect("");
+    conn.execute_batch("CREATE TABLE G (N INTEGER)").unwrap();
+    conn.execute_batch("CREATE TABLE NUMEROS (N INTEGER)").unwrap();
+    conn.execute_batch(
+        "EXECUTE BLOCK AS DECLARE I INTEGER = 0; BEGIN \
+         WHILE (I < 2500) DO BEGIN I = I + 1; INSERT INTO NUMEROS VALUES (:I); END END",
+    )
+    .unwrap();
+    let sql = "SELECT N, 'v' || N FROM NUMEROS WHERE N <= CAST(? AS INTEGER)";
+    let user_error = || Error::PoolError("da funcao".to_owned());
+    let open_transactions = |conn: &mut Connection| -> i64 {
+        let sql = "SELECT COUNT(*) FROM MON$TRANSACTIONS WHERE MON$ATTACHMENT_ID = CURRENT_CONNECTION \
+                   AND MON$TRANSACTION_ID <> CURRENT_TRANSACTION";
+        conn.prepare(sql).unwrap().query(()).unwrap().next().unwrap().get(0).unwrap()
+    };
+    for size in [1, 400, 1000] {
+        let mut conn = db.connect(&format!("fetch_size={size}"));
+        let mut stmt = conn.prepare(sql).unwrap();
+        let limits = if size == 1 { vec![0, 1, 2, 5] } else { vec![0, 1, 399, 400, 401, 999, 1000, 1001, 2500] };
+        for limit in limits {
+            let whole: Vec<(i32, String)> =
+                stmt.query_map((limit,), |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+            let mut each = Vec::new();
+            let end = stmt
+                .query_each((limit,), |r| {
+                    each.push((r.get::<i32>(0)?, r.get::<String>(1)?));
+                    Ok(Continue(()))
+                })
+                .unwrap();
+            assert_eq!((end.rows, end.finished), (limit as usize, true), "lote {size}");
+            assert!(each == whole && each.len() == limit as usize, "lote {size}, {limit} linhas");
+            // Parar na metade e usar o mesmo statement de novo.
+            let mut seen = 0;
+            let end = stmt.query_each((limit,), |_| {
+                seen += 1;
+                Ok(if seen > limit / 2 { Break(()) } else { Continue(()) })
+            });
+            let end = end.unwrap();
+            assert_eq!((end.rows as i32, end.finished), if limit == 0 { (0, true) } else { (limit / 2 + 1, false) });
+            let failed = stmt.query_each((limit,), |_| Err(user_error()));
+            assert_eq!(failed.is_err(), limit > 0);
+        }
+        drop(stmt);
+
+        // Divisao por zero na linha 700: com lote de 400 cai no 2o; as linhas anteriores chegam.
+        if size == 400 {
+            let mut stmt = conn.prepare("SELECT N, 1 / (700 - N) FROM NUMEROS").unwrap();
+            for _ in 0..2 {
+                let mut seen = 0;
+                let result = stmt.query_each((), |r| {
+                    seen = r.get(0)?;
+                    Ok(Continue(()))
+                });
+                assert!(matches!(result, Err(Error::FirebirdError(_))), "{result:?}");
+                assert_eq!(seen, 699);
+            }
+        }
+        assert_eq!(open_transactions(&mut conn), 0, "lote {size}");
+    }
+
+    // Grava e devolve: fim confirma, erro da funcao desfaz.
+    let count = |conn: &mut Connection| -> i64 {
+        conn.prepare("SELECT COUNT(*) FROM G").unwrap().query(()).unwrap().next().unwrap().get(0).unwrap()
+    };
+    let insert = "INSERT INTO G SELECT 1 FROM RDB$TYPES ROWS 10 RETURNING N";
+    let end = conn.prepare(insert).unwrap().query_each((), |_| Ok(Continue(()))).unwrap();
+    assert_eq!((end.rows, count(&mut conn)), (10, 10));
+    conn.prepare(insert).unwrap().query_each((), |_| Err(user_error())).unwrap_err();
+    assert_eq!(count(&mut conn), 10);
+    let end = conn.prepare("UPDATE G SET N = 2").unwrap().query_each((), |_| Ok(Continue(()))).unwrap();
+    assert_eq!((end.rows, end.finished), (0, true));
+    assert_eq!(open_transactions(&mut conn), 0);
 }
 
 /// BLOB com pedacos vazios no meio; BLOB que nao existe; transacao que nao existe. Depois de cada

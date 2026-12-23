@@ -46,7 +46,7 @@ impl Iterator for Rows {
 
     fn next(&mut self) -> Option<Row> {
         match self.rows.pop_front() {
-            Some(row) => Some(Row { row: row }),
+            Some(row) => Some(Row::new(row)),
             None => None,
         }
     }
@@ -57,6 +57,10 @@ pub struct Row {
 }
 
 impl Row {
+    pub(crate) fn new(row: Vec<CellValue>) -> Row {
+        Row { row }
+    }
+
     pub fn get<T>(&self, idx: usize) -> Result<T, Error>
     where
         CellValue: CellValueToVal<T>,

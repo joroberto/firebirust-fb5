@@ -177,6 +177,12 @@ impl Connection {
         self.dirty.set(true);
     }
 
+    /// Trabalho de outros statements na transacao padrao, ou snapshot mantido: ela nao e so do
+    /// statement que esta executando.
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.dirty.get() || self.held.get()
+    }
+
     /// Caminho de erro/descarte de um statement com autocommit: se a transacao padrao esta aberta
     /// e SEM trabalho pendente (nem snapshot mantido), desfaz-a para a conexao nao ficar ociosa com
     /// ela aberta. Melhor esforco.
@@ -494,8 +500,8 @@ impl Connection {
         wp.execute_and_request_rows(stmt_handle, trans_handle, params, blr, rows)
     }
 
-    pub(crate) fn _read_rows(&self, trans_handle: i32, xsqlda: &[XSQLVar]) -> Result<Batch, Error> {
-        self.wp.borrow_mut().op_fetch_response(trans_handle, xsqlda)
+    pub(crate) fn _read_rows(&self, trans_handle: i32, xsqlda: &[XSQLVar], inline_room: usize) -> Result<Batch, Error> {
+        self.wp.borrow_mut().op_fetch_response(trans_handle, xsqlda, inline_room)
     }
 
     #[cfg(test)]
@@ -535,10 +541,11 @@ impl Connection {
         stmt_handle: i32,
         rows: u32,
         xsqlda: &[XSQLVar],
+        inline_room: usize,
     ) -> Result<Batch, Error> {
         let mut wp = self.wp.borrow_mut();
         wp.op_fetch(stmt_handle, &[], rows)?;
-        wp.op_fetch_response(trans_handle, xsqlda)
+        wp.op_fetch_response(trans_handle, xsqlda, inline_room)
     }
 
     pub(crate) fn _get_blob_segments(
@@ -925,6 +932,268 @@ pub(crate) mod tests_tx {
             drop(conn);
             server.verify();
         }
+    }
+
+    // ---- query_each ----
+
+    use crate::QueryEnd;
+    use std::ops::ControlFlow::{Break, Continue};
+
+    fn rows(values: &[i32]) -> Vec<u8> {
+        values.iter().flat_map(|n| integer_row(*n)).collect()
+    }
+    fn end(rows: usize, finished: bool) -> QueryEnd {
+        QueryEnd { rows, finished }
+    }
+    fn ok(n: usize) -> Vec<u8> {
+        join(&vec![response(0, &[]); n])
+    }
+    /// Consulta com autocommit de uma coluna inteira; `answer` responde ao execute + 1o pedido.
+    fn each_steps(answer: Vec<u8>, rest: Vec<Step>) -> Vec<Step> {
+        let mut steps = autocommit_select_steps(SELECT);
+        steps.push(Step::Expect(join(&[execute_request(TRANS), fetch_request(&one_column_blr(SQL_TYPE_LONG, 4))])));
+        steps.push(Step::Send(join(&[response(0, &[]), answer])));
+        steps.extend(rest);
+        steps.push(Step::Expect(free_request(2)));
+        steps
+    }
+    /// Roda `query_each` nesse roteiro e devolve o que ela devolveu e as linhas entregues.
+    fn run_each(
+        steps: Vec<Step>,
+        mut on_row: impl FnMut(i32) -> Result<std::ops::ControlFlow<()>, Error>,
+    ) -> (Result<QueryEnd, Error>, Vec<i32>, Option<usize>) {
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection();
+        let mut seen = Vec::new();
+        let (result, affected) = {
+            let mut stmt = conn.prepare(SELECT).unwrap();
+            let result = stmt.query_each((), |row| {
+                let n = row.get(0)?;
+                seen.push(n);
+                on_row(n)
+            });
+            (result, stmt.affected_rows())
+        };
+        assert_eq!(conn.test_default_handle(), -1, "transacao padrao ficou aberta");
+        assert!(!conn.is_broken());
+        drop(conn);
+        server.verify();
+        (result, seen, affected)
+    }
+    fn user_error() -> Error {
+        Error::PoolError("da funcao".to_owned())
+    }
+    fn close_and(op: u32) -> Vec<Step> {
+        vec![Step::Expect(join(&[free_request(1), end_request(op)])), Step::Send(ok(2))]
+    }
+
+    #[test]
+    fn query_each_delivers_every_batch_in_order_and_commits() {
+        let more = vec![Step::Expect(fetch_request(&[])), Step::Send(join(&[rows(&[3]), row_header(100, 0)]))];
+        let steps = each_steps(join(&[rows(&[1, 2]), row_header(0, 0)]), [more, close_and(OP_COMMIT)].into_iter().flatten().collect());
+        let (result, seen, affected) = run_each(steps, |_| Ok(Continue(())));
+        assert_eq!((result.unwrap(), seen, affected), (end(3, true), vec![1, 2, 3], Some(3)));
+    }
+
+    /// Parar no meio: nada mais e pedido, o cursor e fechado e a transacao confirmada.
+    #[test]
+    fn query_each_stops_when_the_function_says_so() {
+        let steps = each_steps(join(&[rows(&[1, 2, 3]), row_header(0, 0)]), close_and(OP_COMMIT));
+        let (result, seen, affected) = run_each(steps, |n| Ok(if n == 2 { Break(()) } else { Continue(()) }));
+        assert_eq!((result.unwrap(), seen, affected), (end(2, false), vec![1, 2], Some(2)));
+    }
+
+    #[test]
+    fn an_error_from_the_function_closes_the_cursor_and_rolls_back() {
+        let steps = each_steps(join(&[rows(&[1, 2]), row_header(0, 0)]), close_and(OP_ROLLBACK));
+        let (result, seen, _) = run_each(steps, |_| Err(user_error()));
+        assert!(matches!(result, Err(Error::PoolError(ref m)) if m == "da funcao"), "{result:?}");
+        assert_eq!(seen, [1]);
+    }
+
+    /// `panic` na funcao: a mesma limpeza, e a conexao continua boa.
+    #[test]
+    fn a_panic_in_the_function_closes_the_cursor_and_rolls_back() {
+        let steps = each_steps(join(&[rows(&[1]), row_header(0, 0)]), close_and(OP_ROLLBACK));
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut stmt = conn.prepare(SELECT).unwrap();
+            let _ = stmt.query_each((), |_| panic!("de proposito"));
+        }));
+        assert!(caught.is_err());
+        assert_eq!(conn.test_default_handle(), -1);
+        assert!(!conn.is_broken());
+        drop(conn);
+        server.verify();
+    }
+
+    /// As linhas que chegaram antes do erro sao entregues; o erro, ja recebido, vale mais que o
+    /// pedido de parar.
+    #[test]
+    fn rows_received_before_a_fetch_error_are_delivered_and_then_the_error_is_returned() {
+        for stop_at in [99, 1] {
+            let answer = join(&[rows(&[1, 2]), response(0, &gds_error())]);
+            let steps = each_steps(answer, close_and(OP_ROLLBACK));
+            let (result, seen, _) = run_each(steps, |n| Ok(if n == stop_at { Break(()) } else { Continue(()) }));
+            assert!(matches!(result, Err(Error::FirebirdError(ref e)) if e.message.contains("arithmetic")), "{result:?}");
+            assert_eq!(seen, if stop_at == 1 { vec![1] } else { vec![1, 2] });
+        }
+    }
+
+    #[test]
+    fn a_refused_commit_at_the_end_of_query_each_is_returned_and_rolled_back() {
+        let refused = vec![
+            Step::Expect(join(&[free_request(1), end_request(OP_COMMIT)])),
+            Step::Send(join(&[response(0, &[]), response(0, &gds_error())])),
+            Step::Expect(end_request(OP_ROLLBACK)),
+            Step::Send(ok(1)),
+        ];
+        let (result, seen, _) = run_each(each_steps(join(&[rows(&[1]), row_header(100, 0)]), refused), |_| Ok(Continue(())));
+        assert!(matches!(result, Err(Error::FirebirdError(_))), "{result:?}");
+        assert_eq!(seen, [1]);
+    }
+
+    /// Transacao explicita, snapshot mantido, trabalho pendente e statement sem autocommit: so o
+    /// cursor e fechado, com sucesso ou com erro da funcao.
+    #[test]
+    fn query_each_never_ends_a_transaction_that_is_not_its_own() {
+        let blr = one_column_blr(SQL_TYPE_LONG, 4);
+        for case in ["explicita", "snapshot", "pendente", "sem autocommit"] {
+            for fails in [false, true] {
+                let mut steps = Vec::from(prepare_steps(&describe_one_column(ISC_INFO_SQL_STMT_SELECT, SQL_TYPE_LONG, 4)));
+                steps.extend([
+                    Step::Expect(join(&[execute_request(TRANS), fetch_request(&blr)])),
+                    Step::Send(join(&[response(0, &[]), rows(&[1]), row_header(100, 0)])),
+                    Step::Expect(join(&[free_request(1), free_request(2)])),
+                ]);
+                let server = FakeServer::new(steps);
+                let mut conn = server.connection();
+                let (mut trans, mut autocommit) = (None, true);
+                if case == "explicita" {
+                    (trans, autocommit) = (Some(TRANS), false);
+                } else {
+                    conn.test_set_default(TRANS);
+                    conn.held.set(case == "snapshot");
+                    conn.dirty.set(case == "pendente");
+                    autocommit = case != "sem autocommit";
+                }
+                let result = conn
+                    ._prepare(SELECT, trans, autocommit)
+                    .unwrap()
+                    .query_each((), |_| if fails { Err(user_error()) } else { Ok(Continue(())) });
+                assert_eq!(result.is_err(), fails, "{case}");
+                if case == "sem autocommit" {
+                    assert!(conn.dirty.get(), "o trabalho pendente nao foi anotado");
+                }
+                assert_eq!(conn.test_default_handle(), if case == "explicita" { -1 } else { TRANS }, "{case}");
+                conn.test_set_default(-1);
+                drop(conn);
+                server.verify();
+            }
+        }
+    }
+
+    /// Linha unica: zero ou uma chamada, depois de a resposta inteira ter sido lida. Comando sem
+    /// saida: nenhuma, e a contagem e a do servidor.
+    #[test]
+    fn query_each_on_statements_without_a_cursor() {
+        for (count, delivered) in [(1u32, vec![7]), (0, vec![])] {
+            let describe = describe_one_column(ISC_INFO_SQL_STMT_EXEC_PROCEDURE, SQL_TYPE_LONG, 4);
+            let head = [OP_EXECUTE2, STMT, TRANS as u32, 0, 0, 0].map(u32b).concat();
+            let blr = xdr(&one_column_blr(SQL_TYPE_LONG, 4));
+            let row = if count == 1 { join(&[vec![0; 4], u32b(7)]) } else { vec![] };
+            let mut steps = Vec::from(prepare_steps(&describe));
+            steps.extend([
+                Step::Expect(join(&[head, blr, u32b(0), u32b(0)])),
+                Step::Send(join(&[u32b(OP_SQL_RESPONSE), u32b(count), row, response(0, &[])])),
+                Step::Expect(free_request(2)),
+            ]);
+            let server = FakeServer::new(steps);
+            let mut conn = server.connection();
+            {
+                let mut stmt = conn._prepare(SELECT, Some(TRANS), false).unwrap();
+                let mut seen: Vec<i32> = Vec::new();
+                let result = stmt.query_each((), |row| {
+                    seen.push(row.get(0)?);
+                    Ok(Continue(()))
+                });
+                assert_eq!(result.unwrap(), end(delivered.len(), true));
+                assert_eq!(seen, delivered);
+            }
+            drop(conn);
+            server.verify();
+        }
+
+        let mut steps = Vec::from(prepare_steps(&describe_of(ISC_INFO_SQL_STMT_UPDATE)));
+        let counts = [ISC_INFO_SQL_RECORDS, 8, 0, 15, 4, 0, 3, 0, 0, 0, ISC_INFO_END, ISC_INFO_END];
+        steps.extend([Step::Skip, Step::Send(join(&[response(0, &[]), response_buf(0, &counts, &[])])), Step::Expect(free_request(2))]);
+        let server = FakeServer::new(steps);
+        let mut conn = server.connection();
+        {
+            let mut stmt = conn._prepare(SELECT, Some(TRANS), false).unwrap();
+            let result = stmt.query_each((), |_| panic!("comando sem saida nao tem linha"));
+            assert_eq!(result.unwrap(), end(0, true));
+            assert_eq!(stmt.affected_rows(), Some(3));
+        }
+        drop(conn);
+        server.verify();
+    }
+
+    /// BLOB que nao veio junto so e lido na hora de entregar a linha dele.
+    #[test]
+    fn query_each_reads_a_blob_only_when_its_row_is_delivered() {
+        let steps = vec![
+            Step::Expect(join(&[execute_request_19(), fetch_request(&blobs_blr(1))])),
+            Step::Send(join(&[response(0, &[]), blob_row(&[Some(1)]), blob_row(&[Some(2)]), row_header(0, 0)])),
+            Step::Expect(open_and_get_request(1)),
+            Step::Send(join(&[response(9, &[]), response_buf(2, &segments(&[b"um"]), &[])])),
+            Step::Expect(join(&[close_blob_request(9), free_request(1), free_request(2)])),
+        ];
+        with_blob_statement(steps, ISC_INFO_SQL_STMT_SELECT, &[TEXT], |stmt| {
+            let result = stmt.query_each((), |row| {
+                assert_eq!(row.get::<String>(0)?, "um");
+                Ok(Break(()))
+            });
+            assert_eq!(result.unwrap(), end(1, false));
+        });
+    }
+
+    /// Um lote guarda no maximo 16 MB de BLOB em linha; o que passa e lido quando a linha dele e
+    /// entregue. Nenhuma linha se perde.
+    #[test]
+    fn query_each_keeps_a_limited_amount_of_inline_blobs_per_batch() {
+        const SIZE: usize = 60_000;
+        let fits = 16 * 1024 * 1024 / SIZE;
+        let total = fits + 2;
+        let content = vec![b'x'; SIZE];
+        let mut answer = response(0, &[]);
+        for _ in 0..total {
+            answer.extend(inline_blob(TRANS, 1, &segments(&[&content])));
+            answer.extend(blob_row(&[Some(1)]));
+        }
+        answer.extend(row_header(100, 0));
+        let read = || Step::Send(join(&[response(9, &[]), response_buf(2, &segments(&[b"lido"]), &[])]));
+        let steps = vec![
+            Step::Expect(join(&[execute_request_19(), fetch_request(&blobs_blr(1))])),
+            Step::Send(answer),
+            Step::Expect(open_and_get_request(1)),
+            read(),
+            Step::Expect(join(&[close_blob_request(9), open_and_get_request(1)])),
+            Step::Send(response(0, &[])),
+            read(),
+            Step::Expect(join(&[close_blob_request(9), free_request(1), free_request(2)])),
+        ];
+        with_blob_statement(steps, ISC_INFO_SQL_STMT_SELECT, &[TEXT], |stmt| {
+            let mut lengths = Vec::new();
+            let result = stmt.query_each((), |row| {
+                lengths.push(row.get::<String>(0)?.len());
+                Ok(Continue(()))
+            });
+            assert_eq!(result.unwrap(), end(total, true));
+            assert_eq!(lengths[..fits], vec![SIZE; fits]);
+            assert_eq!(lengths[fits..], [4, 4]);
+        });
     }
 
     // ---- BLOB ----

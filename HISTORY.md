@@ -10,6 +10,9 @@
 - With a server that lists a cipher without its nonce (protocols 13 to 15 on Firebird 4+), the next cipher in the list
   is used; the connection used to go on unencrypted.
 
+- New `Statement::query_each`: rows one at a time, with the memory of a single batch.
+- Negative numbers in server messages keep their sign (`SQL error code = -204`, it was 4294967092).
+
 ### Performance (same results, same API)
 - Protocols 18 and 19: BLOBs of up to about 64 KB come with the row. New option `max_protocol` (13 to 19).
 - Larger BLOBs: open and first segment in one packet, then four 64 KB requests at a time (it was one of 8 KB).

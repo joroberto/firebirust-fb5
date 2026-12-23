@@ -30,6 +30,7 @@ use super::xsqlvar::XSQLVar;
 use super::*;
 
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
 
 pub(crate) const DSQL_CLOSE: i32 = 1;
 const DSQL_DROP: i32 = 2;
@@ -130,6 +131,28 @@ impl Drop for OpenCursor<'_> {
     }
 }
 
+/// Desfaz a transacao padrao ao sair de escopo, se ela ainda esta aberta e e so deste statement:
+/// erro, `panic` ou commit recusado. Depois do commit nao ha o que desfazer.
+struct UndoOnDrop<'conn>(&'conn Connection);
+
+impl Drop for UndoOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.release_default_if_clean();
+    }
+}
+
+/// BLOB em linha que `query_each` guarda por lote; o resto e lido ao entregar a linha.
+const EACH_INLINE_ROOM: usize = 16 * 1024 * 1024;
+
+/// Como terminou um `query_each`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryEnd {
+    /// Linhas entregues a funcao.
+    pub rows: usize,
+    /// `false` = a funcao pediu para parar.
+    pub finished: bool,
+}
+
 pub struct Statement<'conn> {
     conn: &'conn Connection,
     /// Transacao explicita do statement; `None` = a padrao da conexao (aberta sob demanda).
@@ -204,7 +227,15 @@ impl Statement<'_> {
         }
     }
 
-    /// Le os BLOBs que nao vieram junto da linha (um por celula) dentro da transacao `trans`.
+    /// Troca o id de um BLOB que nao veio junto da linha pelo conteudo, lido na transacao `trans`.
+    /// Falha de leitura e erro do chamador: nunca vira valor vazio.
+    fn resolve_blob(&self, cell: &mut CellValue, trans: i32) -> Result<(), Error> {
+        if let CellValue::BlobBinary(content) | CellValue::BlobText(content) = cell {
+            *content = self.conn._get_blob_segments(content, trans)?;
+        }
+        Ok(())
+    }
+
     fn resolve_blobs(
         &self,
         rows: &mut VecDeque<Vec<CellValue>>,
@@ -212,10 +243,7 @@ impl Statement<'_> {
         trans: i32,
     ) -> Result<(), Error> {
         for &(row, column) in pending {
-            if let CellValue::BlobBinary(cell) | CellValue::BlobText(cell) = &mut rows[row][column] {
-                // Falha de leitura do BLOB e erro do chamador: nunca vira valor vazio.
-                *cell = self.conn._get_blob_segments(cell, trans)?;
-            }
+            self.resolve_blob(&mut rows[row][column], trans)?;
         }
         Ok(())
     }
@@ -254,7 +282,7 @@ impl Statement<'_> {
                 self.rows_per_fetch,
             )?;
             let cursor = OpenCursor { conn: self.conn, stmt_handle: self.stmt_handle };
-            let mut batch = self.conn._read_rows(trans, &self.xsqlda)?;
+            let mut batch = self.conn._read_rows(trans, &self.xsqlda, usize::MAX)?.complete()?;
             loop {
                 let before = rows.len();
                 pending.extend(batch.pending.iter().map(|(row, column)| (before + row, *column)));
@@ -262,7 +290,10 @@ impl Statement<'_> {
                 if !batch.more {
                     break;
                 }
-                batch = self.conn._fetch(trans, self.stmt_handle, self.rows_per_fetch, &self.xsqlda)?;
+                batch = self
+                    .conn
+                    ._fetch(trans, self.stmt_handle, self.rows_per_fetch, &self.xsqlda, usize::MAX)?
+                    .complete()?;
             }
 
             self.resolve_blobs(&mut rows, &pending, trans)?;
@@ -302,6 +333,120 @@ impl Statement<'_> {
         }
 
         Ok(Rows::new(rows))
+    }
+
+    /// Como `query`, mas entrega cada linha a `each` em vez de guardar todas: a memoria e a de um
+    /// lote (`fetch_size`), qualquer que seja o tamanho do resultado.
+    ///
+    /// `ControlFlow::Break(())` para a leitura. Com autocommit, fim ou parada confirmam a transacao e
+    /// qualquer erro (do servidor, de `each`, ou `panic`) a desfaz. Transacao explicita, snapshot
+    /// mantido, trabalho pendente e `prepare_no_autocommit`: a transacao fica como esta. Se o
+    /// servidor falha no meio, as linhas que chegaram antes sao entregues e depois volta o erro.
+    ///
+    /// O servidor pode ter avancado alem da ultima linha entregue: o resto do lote atual E mais um
+    /// lote, que ele le por conta propria depois de responder. Isso so importa quando ler a linha
+    /// tem efeito (`GEN_ID`, procedure que grava, trava). Para travar linha a linha, use
+    /// `FOR UPDATE WITH LOCK`.
+    ///
+    /// ```no_run
+    /// # use firebirust::{Connection, Error};
+    /// # use std::ops::ControlFlow;
+    /// # fn exemplo(conn: &mut Connection) -> Result<(), Error> {
+    /// let mut total = 0i64;
+    /// conn.prepare("SELECT VALOR FROM VENDAS")?.query_each((), |row| {
+    ///     total += row.get::<i64>(0)?;
+    ///     Ok(ControlFlow::Continue(()))
+    /// })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn query_each<P, F>(&mut self, params: P, mut each: F) -> Result<QueryEnd, Error>
+    where
+        P: Params,
+        F: FnMut(&Row) -> Result<ControlFlow<()>, Error>,
+    {
+        let autocommit = should_autocommit(self.autocommit, self.explicit_trans);
+        // Declarado antes do cursor: sai depois dele.
+        let _undo = autocommit.then(|| UndoOnDrop(self.conn));
+        params.__bind_in(self)?;
+        let trans = self.trans()?;
+        if self.explicit_trans.is_none() && !self.autocommit {
+            self.conn.mark_dirty();
+        }
+        let commit = autocommit && !self.conn.has_pending_work();
+        self.last_affected = Some(0);
+
+        let (cursor, mut batch) = if opens_cursor(self.stmt_type) {
+            self.describe_output()?;
+            self.conn._execute_and_request_rows(
+                trans,
+                self.stmt_handle,
+                self.params.as_slice(),
+                &self.blr,
+                self.rows_per_fetch,
+            )?;
+            let cursor = OpenCursor { conn: self.conn, stmt_handle: self.stmt_handle };
+            (Some(cursor), self.conn._read_rows(trans, &self.xsqlda, EACH_INLINE_ROOM)?)
+        } else if returns_singleton(self.stmt_type, self.xsqlda.len()) {
+            self.describe_output()?;
+            let answer = self.conn._execute_singleton(
+                trans,
+                self.stmt_handle,
+                self.params.as_slice(),
+                &self.blr,
+                &self.xsqlda,
+            )?;
+            (None, answer)
+        } else {
+            self.last_affected = self.conn._execute_statement(
+                trans,
+                self.stmt_handle,
+                self.stmt_type,
+                self.params.as_slice(),
+            )?;
+            if commit {
+                self.conn.finish_autocommit()?;
+            }
+            return Ok(QueryEnd { rows: 0, finished: true });
+        };
+
+        // Cada lote e lido inteiro antes da primeira chamada: durante `each` nao ha resposta de
+        // linhas por ler.
+        let mut end = QueryEnd { rows: 0, finished: true };
+        loop {
+            let mut pending = batch.pending.into_iter().peekable();
+            for (i, mut row) in batch.rows.into_iter().enumerate() {
+                while let Some((_, column)) = pending.next_if(|(r, _)| *r == i) {
+                    self.resolve_blob(&mut row[column], trans)?;
+                }
+                end.rows += 1;
+                self.last_affected = Some(end.rows);
+                if each(&Row::new(row))?.is_break() {
+                    end.finished = false;
+                    break;
+                }
+            }
+            if let Some(e) = batch.error {
+                return Err(e);
+            }
+            if !end.finished || !batch.more {
+                break;
+            }
+            batch = self.conn._fetch(
+                trans,
+                self.stmt_handle,
+                self.rows_per_fetch,
+                &self.xsqlda,
+                EACH_INLINE_ROOM,
+            )?;
+        }
+
+        match cursor {
+            Some(cursor) if commit => cursor.close_and_commit()?,
+            None if commit => self.conn.finish_autocommit()?,
+            _ => {}
+        }
+        Ok(end)
     }
 
     pub fn query_map<T, P, F>(&mut self, params: P, f: F) -> Result<MappedRows<F>, Error>

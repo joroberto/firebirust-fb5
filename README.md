@@ -71,6 +71,29 @@ The driver offers protocols 13 (Firebird 3) to 19 (Firebird 5.0.3+) and the serv
 With protocol 19 every BLOB of up to about 64 KB arrives together with its row, with no request of its own. Larger ones,
 and all of them on older servers, are read from the server when the query runs.
 
+### Large results: `query_each`
+
+`query` keeps every row in memory. `query_each` hands the rows to a function one at a time and keeps only one batch
+(`fetch_size`), whatever the size of the result:
+
+```rust
+use std::ops::ControlFlow;
+
+let mut total = 0i64;
+let end = conn.prepare("SELECT AMOUNT FROM SALES")?.query_each((), |row| {
+    total += row.get::<i64>(0)?;
+    Ok(ControlFlow::Continue(()))      // Break(()) stops reading
+})?;
+println!("{} rows, read to the end: {}", end.rows, end.finished);
+```
+
+- With autocommit, reaching the end or stopping commits; an error (from the server or from the function) or a panic
+  rolls back. An explicit transaction, a held snapshot, pending work and `prepare_no_autocommit` are left as they are.
+- If the server fails halfway, the rows received before the error are delivered and then the error is returned.
+- The server may have advanced past the last delivered row: the rest of the current batch AND one more batch. It only
+  matters when reading a row has an effect (`GEN_ID`, a procedure that writes). To lock row by row use
+  `FOR UPDATE WITH LOCK`.
+
 ### Execute SQL
 
 ```rust

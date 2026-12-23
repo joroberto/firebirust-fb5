@@ -437,6 +437,24 @@ pub(crate) struct Batch {
     pub(crate) more: bool,
     /// Celulas (linha em `rows`, coluna) que ainda tem o id do BLOB em vez do conteudo.
     pub(crate) pending: Vec<(usize, usize)>,
+    /// Falha depois das linhas em `rows`.
+    pub(crate) error: Option<Error>,
+    /// Quanto conteudo de BLOB em linha o lote ainda aceita; o que passa fica em `pending`.
+    inline_room: usize,
+}
+
+impl Batch {
+    fn new(inline_room: usize) -> Batch {
+        Batch { rows: Vec::new(), more: false, pending: Vec::new(), error: None, inline_room }
+    }
+
+    /// Para quem so quer o lote inteiro.
+    pub(crate) fn complete(self) -> Result<Batch, Error> {
+        match self.error {
+            Some(e) => Err(e),
+            None => Ok(self),
+        }
+    }
 }
 
 /// Falha de protocolo (servidor fora do esperado): erro comum, nunca panic.
@@ -610,11 +628,11 @@ impl WireProtocol {
                     }
                 }
                 ISC_ARG_NUMBER => {
-                    let num = self.read_u32()?;
+                    let num = self.read_u32()? as i32;
                     num_arg += 1;
                     if !in_warning {
                         if gds_code == 335544436 {
-                            sql_code = num as i32;
+                            sql_code = num;
                         }
                         let place_folder = format!("@{}", num_arg);
                         message = message.replace(&place_folder, &num.to_string());
@@ -1585,7 +1603,13 @@ impl WireProtocol {
         self.send_packets()
     }
 
-    pub fn op_fetch_response(&mut self, trans_handle: i32, xsqlda: &[XSQLVar]) -> Result<Batch, Error> {
+    /// Le um lote. Falha antes da primeira linha volta como `Err`; depois dela, em `Batch::error`.
+    pub fn op_fetch_response(
+        &mut self,
+        trans_handle: i32,
+        xsqlda: &[XSQLVar],
+        inline_room: usize,
+    ) -> Result<Batch, Error> {
         debug_print!("op_fetch_response()");
         let mut opcode = self.next_opcode()?;
         while opcode == OP_RESPONSE && self.lazy_response_count > 0 {
@@ -1614,12 +1638,22 @@ impl WireProtocol {
             )));
         }
 
+        let mut batch = Batch::new(inline_room);
+        match self.read_batch_rows(trans_handle, xsqlda, &mut batch) {
+            Ok(more) => batch.more = more,
+            Err(e) if batch.rows.is_empty() => return Err(e),
+            Err(e) => batch.error = Some(e),
+        }
+        Ok(batch)
+    }
+
+    /// As linhas de um lote, a partir do cabecalho da primeira. Devolve se o cursor tem mais.
+    fn read_batch_rows(&mut self, trans_handle: i32, xsqlda: &[XSQLVar], batch: &mut Batch) -> Result<bool, Error> {
         let mut status = self.read_u32()?;
         let mut count = self.read_u32()?;
-        let mut batch = Batch { rows: Vec::new(), more: false, pending: Vec::new() };
         let mut nulls = Vec::new();
         while count > 0 {
-            self.read_row(trans_handle, xsqlda, &mut nulls, &mut batch)?;
+            self.read_row(trans_handle, xsqlda, &mut nulls, batch)?;
             // Cada linha traz o proprio cabecalho: nunca descartar o opcode. Um op_response de
             // erro no meio do fetch (cursor abortado) era lido como "status 0, sem linhas" e
             // o resto do quadro corrompia o fluxo.
@@ -1642,8 +1676,7 @@ impl WireProtocol {
         }
 
         self.inline_blobs.clear();
-        batch.more = status != 100;
-        Ok(batch)
+        Ok(status != 100)
     }
 
     /// Execute + fetch no mesmo envio (1 ida e volta a menos). Se o execute falha, a resposta
@@ -1969,10 +2002,16 @@ impl WireProtocol {
             if x.sqltype == SQL_TYPE_BLOB {
                 let mut id = [0; 8];
                 id.copy_from_slice(self.channel.view(8)?);
-                let content = self.inline_blobs.take(trans_handle, &id).unwrap_or_else(|| {
-                    batch.pending.push((batch.rows.len(), i));
-                    id.to_vec()
-                });
+                let content = match self.inline_blobs.take(trans_handle, &id) {
+                    Some(content) if content.len() <= batch.inline_room => {
+                        batch.inline_room -= content.len();
+                        content
+                    }
+                    _ => {
+                        batch.pending.push((batch.rows.len(), i));
+                        id.to_vec()
+                    }
+                };
                 row.push(x.blob_cell(content));
                 continue;
             }
@@ -2024,7 +2063,7 @@ impl WireProtocol {
             return Err(protocol_error("opcode inesperado no lugar da linha"));
         }
 
-        let mut batch = Batch { rows: Vec::new(), more: false, pending: Vec::new() };
+        let mut batch = Batch::new(usize::MAX);
         if self.read_u32()? == 0 {
             self.inline_blobs.clear();
         } else {
@@ -2219,6 +2258,16 @@ pub(crate) mod fluxo_de_fio {
         v
     }
 
+    /// O codigo SQL e negativo: na mensagem saia como 4294967092 em vez de -204.
+    #[test]
+    fn a_negative_number_in_the_error_message_keeps_its_sign() {
+        let status = [ISC_ARG_GDS, 335544436, ISC_ARG_NUMBER, -204i32 as u32].map(u32b).concat();
+        let mut wp = wire(response(0, &status), 5);
+        let Err(Error::FirebirdError(e)) = wp.op_response() else { panic!("era para dar erro") };
+        assert_eq!(e.sql_code, -204);
+        assert!(e.message.contains("-204"), "{}", e.message);
+    }
+
     /// WireProtocol ligado a um servidor que escreve `bytes`, fica calado e desliga quando o
     /// cliente se despede (op_detach).
     pub(crate) fn wire(bytes: Vec<u8>, socket_timeout: u64) -> WireProtocol {
@@ -2369,7 +2418,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(response(0, &gds_error()));
         let mut wp = wire(bytes, 3);
         assert!(matches!(
-            wp.op_fetch_response(1, &[]),
+            wp.op_fetch_response(1, &[], usize::MAX).and_then(Batch::complete),
             Err(Error::FirebirdError(_))
         ));
     }
@@ -2384,7 +2433,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(u32b(100)); // fim do cursor
         bytes.extend(u32b(0));
         let mut wp = wire(bytes, 3);
-        let Batch { rows, more, .. } = wp.op_fetch_response(1, &[]).unwrap();
+        let Batch { rows, more, .. } = wp.op_fetch_response(1, &[], usize::MAX).and_then(Batch::complete).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(!more);
     }
@@ -2434,7 +2483,7 @@ pub(crate) mod fluxo_de_fio {
         let mut wp = wire(bytes, 3);
         wp.lazy_response_count = 1;
         wp.execute_and_request_rows(1, 1, &[], &[], 400).unwrap();
-        let Batch { rows, more, .. } = wp.op_fetch_response(1, &[]).unwrap();
+        let Batch { rows, more, .. } = wp.op_fetch_response(1, &[], usize::MAX).and_then(Batch::complete).unwrap();
         assert!(rows.is_empty() && !more);
         assert!(!wp.channel_failed());
         assert_eq!(wp.op_response().unwrap().0, 9, "fio desalinhado");
@@ -2659,7 +2708,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend(u32b(0));
         let server = FakeServer::new(vec![Step::SendByteByByte(bytes)]);
         let mut wp = server.wire();
-        let Batch { rows, more, .. } = wp.op_fetch_response(1, &columns).unwrap();
+        let Batch { rows, more, .. } = wp.op_fetch_response(1, &columns, usize::MAX).and_then(Batch::complete).unwrap();
         assert!(!more);
         let full = [
             CellValue::Varying("abcde".into()), CellValue::Text("xy".into()), CellValue::Long(7),
@@ -2709,7 +2758,7 @@ pub(crate) mod fluxo_de_fio {
         let mut wp = wire(bytes, 3);
         let columns = [varying_column(5)];
         assert!(matches!(
-            wp.op_fetch_response(1, &columns),
+            wp.op_fetch_response(1, &columns, usize::MAX).and_then(Batch::complete),
             Err(Error::FirebirdError(ref e)) if e.message.contains("limite")
         ));
         assert!(wp.channel_failed());
@@ -2728,7 +2777,7 @@ pub(crate) mod fluxo_de_fio {
         bytes.extend([0u8; 8]);
         let mut wp = wire(bytes, 3);
         assert!(matches!(
-            wp.op_fetch_response(1, &[column]),
+            wp.op_fetch_response(1, &[column], usize::MAX).and_then(Batch::complete),
             Err(Error::ValueError(_))
         ));
         assert!(wp.channel_failed());

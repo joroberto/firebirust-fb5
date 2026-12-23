@@ -61,7 +61,7 @@ pub use crate::param::ToSqlParam;
 pub use crate::pool::{ConnectionPool, PoolOptions, PoolGuard};
 pub use crate::row::Row;
 pub use crate::cellvalue::CellValue;
-pub use crate::statement::{ColumnInfo, Statement};
+pub use crate::statement::{ColumnInfo, QueryEnd, Statement};
 pub use crate::transaction::{IsolationLevel, LockWait, TransactionOptions};
 
 // Column type
