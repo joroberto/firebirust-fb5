@@ -1,75 +1,227 @@
 # firebirust-fb5
 
-Firebird database driver for Rust with support for Firebird 3.0 to 5.0.
+Firebird driver for Rust, for Firebird 3.0 to 5.0. It speaks the wire protocol directly: there is no client library to
+install, on Windows or Linux.
 
-This is a fork of [firebirust](https://github.com/nakagami/firebirust) with additional features for Firebird 4/5 and performance improvements.
+This is a fork of [firebirust](https://github.com/nakagami/firebirust) with support for the types and protocols of Firebird
+4 and 5, a new async version and a long list of fixes and performance improvements.
 
 ## Features
 
-- Wire protocol versions 13-17 (Firebird 3.0 to 5.0)
-- Firebird 4+ types: INT128, TIMESTAMP_TZ, TIME_TZ, DEC64, DEC128
-- Wire compression (zlib)
-- POST_EVENT notifications
-- Connection pooling
-- Transaction isolation levels including ReadConsistency (Firebird 4+)
-- Async/await on any runtime (tokio, async-std, smol or none), with its own pool
+- Wire protocol versions 13 to 19 (Firebird 3.0 to 5.0.3+), negotiated automatically
+- Synchronous and async/await API, the same for queries and transactions; the async one works on any runtime (tokio,
+  async-std, smol or none)
+- Connection pool for both
+- `query_each`: results of any size with the memory of a single batch of rows
+- `execute_many`: many rows in one call, through the native batch of Firebird 4+
+- BLOBs of up to about 64 KB delivered together with the row (Firebird 5.0.3+)
+- Firebird 4+ types: INT128, DECFLOAT, TIME and TIMESTAMP WITH TIME ZONE
+- Isolation levels including Read Consistency (Firebird 4+), lock timeout and read-only transactions
+- Encrypted connections (ChaCha and Arc4), SRP authentication and wire compression (zlib)
+- Connection and socket timeouts
+- `POST_EVENT` notifications
+- Schema export as SQL
 
 ## Supported Firebird Versions
 
-- Firebird 3.0+
-- Firebird 4.0+ (full type support)
-- Firebird 5.0 (tested)
+| Server | Protocol | What it adds |
+|--------|----------|--------------|
+| Firebird 3.0 | 13 to 15 | everything not listed below |
+| Firebird 4.0 | 16 and 17 | native batch in `execute_many`, INT128, DECFLOAT, time zones, Read Consistency |
+| Firebird 5.0 | 18 | the same as 4.0 |
+| Firebird 5.0.3 and later | 19 | BLOBs of up to about 64 KB arrive with the row |
+
+The tests run on a real Firebird 5.0.4, from Windows and from Linux. Those that read every data type and every BLOB size are
+repeated in each protocol, from 13 to 19. Firebird 3.0 and 4.0 servers themselves are not part of the tests. Firebird 2.5 and
+earlier are not supported.
+
+## What Changed Since 0.6.0
+
+Version 0.6.0 of this fork is from January 2026. The complete list is in [HISTORY.md](HISTORY.md).
+
+### Performance
+
+Median in ms, on Firebird 5.0.4 over a network with about 3.5 ms of round trip, December 2026. Both versions read and wrote
+exactly the same data.
+
+| Test | 0.6.0 | Now |
+|------|---:|---:|
+| Read 1,000 small BLOBs | 7107 | **55** |
+| Write 10 BLOBs of 1 MB and read them back | 8465 | **1537** |
+| Write 10 BLOBs of 1 MB | 2237 | **718** |
+| Insert 20,000 rows (0.6.0: `EXECUTE BLOCK` by hand; now: `execute_many`) | 1434 | **559** |
+| 5 joins, 72,132 rows | 1453 | **1188** |
+| 2 joins, 60,778 rows | 1200 | **1027** |
+| Open 10 connections | 376 | **333** |
+| 300 short queries with 5 joins, reusing the statement | 1161 | 1157 |
+| 8 connections, 529,046 rows | 2412 | 2364 |
+| The same: processor time | 3922 | **688** |
+| Peak memory of the whole run (now with `query_each`) | 357 MB | **21 MB** |
+| 100 BLOBs of 40 KB, each one with its own commit | **2285** | 2448 |
+| 100 queries outside a transaction, preparing each one | **783** | 1501 |
+
+The last two are slower because of a fix: 0.6.0 kept a transaction open for as long as the connection lived, which hides what
+others commit and prevents the server from cleaning old record versions. Now each command outside a transaction starts and
+ends its own. For a series of small queries, use `conn.transaction()`: inside it the time is the same as before (775 against
+777 ms in the last test).
+
+Large results take about half of this with `fetch_size=1000` (see [URL Parameters](#url-parameters)).
+
+### Fixes
+
+Data:
+- INT128 with decimals and DECFLOAT are exact, or an error when they do not fit; they came back as another value or stopped
+  the program.
+- `BINARY`, `VARBINARY` and `GEN_UUID()` come back as the same bytes; a conversion to text changed them.
+- A BLOB that could not be read is an error; it came back empty.
+- `TIMESTAMP WITH TIME ZONE` works as a parameter.
+- `SELECT ... FOR UPDATE`, `RETURNING` and `EXECUTE PROCEDURE` with output columns return their rows.
+- `rowcount` reports the real number of rows changed; it was always 0.
+- An error in the middle of a result has the message of the server; it was "request synchronization error".
+
+Transactions:
+- Nothing inside an explicit transaction commits by itself.
+- An idle connection no longer keeps a transaction open.
+- After a commit refused by the server the work is rolled back, instead of going into the next commit.
+
+Connection:
+- Unexpected data from the network, a refused login or an error code the driver does not know are errors, never a panic.
+- After a network failure the connection reports `is_broken()`, refuses new commands and does not return to the pool.
+- The pool never goes over `max_size`, and a connection that fails to open does not take up a place.
+- `connect_timeout` and `socket_timeout` put a limit on a server that does not answer.
+- Dropping an async operation halfway no longer corrupts the connection.
+
+### Upgrading from 0.6.0
+
+- The default transaction is Read Committed. It used to be a snapshot opened with the connection: use
+  `conn.hold_snapshot()` if several queries have to see the same instant.
+- Work inside `conn.transaction()` needs `trans.commit()`.
+- A number that does not fit the requested type is an error; it used to be cut.
+- A text parameter over 65,535 bytes is refused. To store more than that in a BLOB, pass it as `&[u8]`.
+- `BINARY` and `VARBINARY` columns arrive as `CellValue::BlobBinary`.
+- `async-std` is no longer a dependency. If your program relied on it, add it to your own `Cargo.toml`.
 
 ## Installation
 
-Add to your `Cargo.toml`:
+Needs Rust 1.88 or newer. Add to your `Cargo.toml`:
+
 ```toml
 [dependencies]
 firebirust = { git = "https://github.com/joroberto/firebirust-fb5" }
 ```
 
-## Basic Usage
+To always build with the same version of the driver, add `rev = "<commit>"`.
 
-### Connection
+## Connecting
 
 ```rust
 use firebirust::Connection;
 
 let mut conn = Connection::connect(
     "firebird://SYSDBA:masterkey@localhost/path/to/database.fdb"
-).unwrap();
+)?;
 ```
 
-### Connection with Options
+The format is `firebird://user:password@host:port/database?option=value&option=value`.
+
+- The port is optional (3050).
+- `host/name` is an alias; `host/folder/file.fdb` is the path `/folder/file.fdb`; `host/C:/folder/file.fdb` is a Windows path.
+- Special characters in the user name or password go percent-encoded (`@` is `%40`).
+- `Connection::create_database` takes the same address and creates the database.
+- Text always travels as UTF-8.
+
+### URL Parameters
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `role` | none | SQL role |
+| `timezone` | the server's | Session time zone (Firebird 4+) |
+| `wire_crypt` | `true` | Encrypt the connection |
+| `auth_plugin_name` | `Srp256` | Authentication: `Srp256` or `Srp` |
+| `compress` | `false` | Compress the connection (zlib) |
+| `connect_timeout` | none | Seconds to open the TCP connection, for each address of the host |
+| `socket_timeout` | none | Seconds without any data before the connection is given up and becomes `is_broken()` |
+| `fetch_size` | `400` | Rows requested in each round trip, 1 to 1000 |
+| `max_protocol` | `19` | Newest protocol to offer, 13 to 19 |
+| `page_size` | `4096` | Page size, only for `create_database` |
+
+- `fetch_size=1000` roughly halves the time of large queries over a network; small queries do not change. After answering,
+  the server reads one more batch of the same size on its own. So a larger value makes `GEN_ID` in a SELECT list, selectable
+  procedures and the like run further ahead of the rows you have received. If the SQL contains the word `LOCK` the driver
+  never asks for more than 400.
+- `socket_timeout` also counts while the server works on a query that has not returned anything yet: choose a value above
+  your slowest one.
+- `compress=true` helps with large results and BLOBs over slow connections.
+
+## Executing SQL
 
 ```rust
-// With wire compression
-let mut conn = Connection::connect(
-    "firebird://SYSDBA:masterkey@localhost/database.fdb?compress=true"
-).unwrap();
+conn.execute_batch(
+    r#"
+    CREATE TABLE users (
+        id INTEGER NOT NULL PRIMARY KEY,
+        name VARCHAR(100) NOT NULL,
+        email VARCHAR(255),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    "#,
+)?;
 
-// With specific auth plugin
-let mut conn = Connection::connect(
-    "firebird://SYSDBA:masterkey@localhost/database.fdb?auth_plugin_name=Srp256"
-).unwrap();
+conn.execute(
+    "INSERT INTO users (id, name, email) VALUES (?, ?, ?)",
+    (1, "John Doe", "john@example.com"),
+)?;
 ```
 
-#### Rows per request: `fetch_size`
+Parameters can be numbers, `bool`, dates, `Decimal`, `&str`, `String`, `&[u8]`, `Vec<u8>`, references to any of them,
+and `Option` (`None` is NULL). With more than 16 of them, or a list built at run time, pass `&[Param]` or
+`&[&dyn ToSqlParam]`.
 
-`?fetch_size=N` (1 to 1000, default 400) sets how many rows are asked for in each round trip. `1000` roughly halves the
-time of large queries over a network; small queries do not change. Values outside the range are refused when connecting.
+To know how many rows were changed, prepare the statement:
 
-After answering, the server reads one more batch of the same size on its own. So a larger value makes `GEN_ID` in a
-SELECT list, selectable procedures and the like run further ahead of the rows you have received. If the SQL contains
-the word `LOCK` the driver never asks for more than 400.
+```rust
+let mut stmt = conn.prepare("UPDATE users SET name = ? WHERE id = ?")?;
+stmt.execute(("Jane Doe", 1))?;
+println!("{:?}", stmt.affected_rows()); // Some(1); None when the server did not say
+```
 
-#### Protocol version: `max_protocol`
+### Query and Fetch Results
 
-The driver offers protocols 13 (Firebird 3) to 19 (Firebird 5.0.3+) and the server picks the newest it knows.
-`?max_protocol=N` (13 to 19) limits the offer, for testing or to work around a server.
+```rust
+let mut stmt = conn.prepare("SELECT id, name, email FROM users WHERE id = ?")?;
+for row in stmt.query((1,))? {
+    let id: i32 = row.get(0)?;
+    let name: String = row.get(1)?;
+    let email: Option<String> = row.get(2)?; // NULL is None
+    println!("User {}: {} {:?}", id, name, email);
+}
+```
 
-With protocol 19 every BLOB of up to about 64 KB arrives together with its row, with no request of its own. Larger ones,
-and all of them on older servers, are read from the server when the query runs.
+A prepared statement can be executed many times, and that is faster than preparing it again for each query.
+
+### Query Map
+
+```rust
+#[derive(Debug)]
+struct User {
+    id: i32,
+    name: String,
+    email: Option<String>,
+}
+
+let mut stmt = conn.prepare("SELECT id, name, email FROM users")?;
+let users = stmt.query_map((), |row| {
+    Ok(User {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        email: row.get(2)?,
+    })
+})?;
+
+for user in users {
+    println!("{:?}", user?);
+}
+```
 
 ### Large results: `query_each`
 
@@ -114,239 +266,94 @@ println!("{:?}", summary.affected);   // [Some(1), Some(1), Some(1)]
 - Rows are tuples of up to 16 values, or `&[Param]` with any number of them. They are all converted in memory before the
   first one is sent: for millions, call it in parts inside a transaction.
 
-### Execute SQL
+## Transactions
+
+### Autocommit (Default)
+
+Each statement executed on the connection commits by itself:
 
 ```rust
-conn.execute_batch(
-    r#"
-    CREATE TABLE users (
-        id INTEGER NOT NULL PRIMARY KEY,
-        name VARCHAR(100) NOT NULL,
-        email VARCHAR(255),
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    "#,
-).unwrap();
-```
-
-### Execute with Parameters
-
-```rust
-conn.execute(
-    "INSERT INTO users (id, name, email) VALUES (?, ?, ?)",
-    (1, "John Doe", "john@example.com"),
-).unwrap();
-
-conn.commit().unwrap();
-```
-
-Parameters can be numbers, `bool`, dates, `Decimal`, `&str`, `String`, `&[u8]`, `Vec<u8>`, references to any of them,
-and `Option` (`None` is NULL). With more than 16 of them, or a list built at run time, pass `&[Param]` or
-`&[&dyn ToSqlParam]`.
-
-### Query and Fetch Results
-
-```rust
-let mut stmt = conn.prepare("SELECT * FROM users WHERE id = ?").unwrap();
-for row in stmt.query((1,)).unwrap() {
-    let id: i32 = row.get(0).unwrap();
-    let name: String = row.get(1).unwrap();
-    println!("User {}: {}", id, name);
-}
-```
-
-### Query Map
-
-```rust
-#[derive(Debug)]
-struct User {
-    id: i32,
-    name: String,
-    email: Option<String>,
-}
-
-let mut stmt = conn.prepare("SELECT id, name, email FROM users").unwrap();
-let users = stmt.query_map((), |row| {
-    Ok(User {
-        id: row.get(0).unwrap(),
-        name: row.get(1).unwrap(),
-        email: row.get(2).unwrap(),
-    })
-}).unwrap();
-
-for user in users {
-    println!("{:?}", user.unwrap());
-}
-```
-
-## Transaction Behavior
-
-### Autocommit Mode (Default)
-
-By default, each INSERT/UPDATE/DELETE statement is automatically committed:
-
-```rust
-let mut conn = Connection::connect("firebird://...").unwrap();
-
-// Each statement commits automatically
-conn.execute("INSERT INTO users (id, name) VALUES (?, ?)", (1, "John")).unwrap();
-conn.execute("UPDATE users SET name = ? WHERE id = ?", ("Jane", 1)).unwrap();
-// No explicit commit needed - already committed
+conn.execute("INSERT INTO users (id, name) VALUES (?, ?)", (2, "Mary"))?;
+conn.execute("UPDATE users SET name = ? WHERE id = ?", ("Jane", 1))?;
+// already committed
 ```
 
 ### Explicit Transaction
 
-For multiple operations that should be atomic:
+For operations that must happen together or not at all:
 
 ```rust
-let mut conn = Connection::connect("firebird://...").unwrap();
+let mut trans = conn.transaction()?;
 
-let mut trans = conn.transaction().unwrap();
+trans.execute("INSERT INTO users (id, name) VALUES (?, ?)", (3, "John"))?;
+trans.execute("INSERT INTO users (id, name) VALUES (?, ?)", (4, "Jane"))?;
 
-trans.execute("INSERT INTO users VALUES (?, ?)", (1, "John")).unwrap();
-trans.execute("INSERT INTO users VALUES (?, ?)", (2, "Jane")).unwrap();
-
-// Must explicitly commit or rollback
-trans.commit().unwrap();
-// or: trans.rollback().unwrap();
+trans.commit()?; // or trans.rollback()?
 ```
 
-### Batch Insert (No Autocommit)
+A transaction dropped without `commit` is rolled back.
 
-For bulk inserts, use `prepare_no_autocommit()` to avoid commit overhead on each row:
+### Several Executions, One Commit
+
+`prepare_no_autocommit` leaves the work pending until `conn.commit()`:
 
 ```rust
-let mut conn = Connection::connect("firebird://...").unwrap();
-
-// Prepare without autocommit for better performance
-let mut stmt = conn.prepare_no_autocommit("INSERT INTO logs (id, msg) VALUES (?, ?)").unwrap();
-
-for i in 0..10000 {
-    stmt.execute((i, format!("Message {}", i))).unwrap();
+let mut stmt = conn.prepare_no_autocommit("INSERT INTO logs (id, msg) VALUES (?, ?)")?;
+for i in 0..100 {
+    stmt.execute((i, format!("Message {}", i)))?;
 }
-
-// Single commit at the end
-conn.commit().unwrap();
+drop(stmt);
+conn.commit()?;
 ```
 
-This reduces insert time significantly (e.g., from ~9000ms to ~6850ms for 10000 rows).
+To insert many rows, `execute_many` is much faster: it does not wait for the server at every row.
 
-## Transaction Isolation Levels
+### Isolation Levels
 
 ```rust
-use firebirust::{Connection, IsolationLevel, LockWait, TransactionOptions};
+use firebirust::{IsolationLevel, LockWait, TransactionOptions};
 
-let mut conn = Connection::connect("firebird://...").unwrap();
-
-// Read Committed (default)
-let mut trans = conn.transaction().unwrap();
-
-// Snapshot isolation
 let options = TransactionOptions::new()
-    .isolation_level(IsolationLevel::Snapshot);
-let mut trans = conn.transaction_with_options(options).unwrap();
-
-// Read Consistency (Firebird 4+)
-let options = TransactionOptions::new()
-    .isolation_level(IsolationLevel::ReadConsistency);
-let mut trans = conn.transaction_with_options(options).unwrap();
-
-// With lock timeout
-let options = TransactionOptions::new()
-    .isolation_level(IsolationLevel::ReadCommitted)
-    .lock_wait(LockWait::Timeout(5)); // 5 seconds timeout
-let mut trans = conn.transaction_with_options(options).unwrap();
-
-// No wait (fail immediately if lock unavailable)
-let options = TransactionOptions::new()
-    .lock_wait(LockWait::NoWait);
-let mut trans = conn.transaction_with_options(options).unwrap();
-
-trans.execute("UPDATE accounts SET balance = balance - 100 WHERE id = 1", ()).unwrap();
-trans.commit().unwrap();
+    .isolation_level(IsolationLevel::Snapshot)
+    .lock_wait(LockWait::Timeout(5)); // seconds; also Wait (default) and NoWait
+let mut trans = conn.transaction_with_options(options)?;
+trans.execute("UPDATE accounts SET balance = balance - 100 WHERE id = 1", ())?;
+trans.commit()?;
 ```
-
-### Available Isolation Levels
 
 | Level | Description |
 |-------|-------------|
-| `ReadCommitted` | Read Committed with record versioning (default) |
-| `ReadCommittedNoRecVersion` | Read Committed with pessimistic locking |
+| `ReadCommitted` | Read Committed, reading the last committed version (default of `TransactionOptions`) |
+| `ReadCommittedNoRecVersion` | Read Committed that waits for uncommitted changes; used by `conn.transaction()` |
 | `ReadCommittedReadOnly` | Read Committed read-only |
 | `Snapshot` | Snapshot isolation (concurrency) |
 | `SnapshotReadOnly` | Snapshot read-only |
 | `Serializable` | Serializable isolation (consistency) |
 | `ReadConsistency` | Read Consistency (Firebird 4+ only) |
 
+From Firebird 4 on, with the default configuration of the server, the first two behave as `ReadConsistency`.
+
+`conn.hold_snapshot()` makes every query of the connection see the same instant of the database, read-only, until `commit`
+or `rollback`. It is meant for copying several tables from a database in use.
+
 ## Connection Pooling
 
 ```rust
 use firebirust::{ConnectionPool, PoolOptions};
 
-let options = PoolOptions {
-    min_size: 2,
-    max_size: 10,
-    connection_lifetime: 3600, // 1 hour, in seconds (0 = infinite)
-    validate: true,
-    acquire_timeout: 30, // seconds
-};
+let options = PoolOptions::new()
+    .max_size(10)
+    .connection_lifetime(3600) // seconds; 0 = no limit
+    .validate(true)            // test the connection before handing it over
+    .acquire_timeout(30);      // seconds waiting for a free connection
+let pool = ConnectionPool::new("firebird://SYSDBA:masterkey@localhost/database.fdb", options)?;
 
-let pool = ConnectionPool::new(
-    "firebird://SYSDBA:masterkey@localhost/database.fdb",
-    options,
-).unwrap();
-
-// Get connection from pool
-let mut conn = pool.get().unwrap();
-
-// Use connection
-conn.execute("INSERT INTO logs (message) VALUES (?)", ("Hello",)).unwrap();
-conn.commit().unwrap();
-
-// Connection is automatically returned to pool when dropped
+let mut conn = pool.get()?;
+conn.execute("INSERT INTO logs (id, msg) VALUES (?, ?)", (1000, "Hello"))?;
+// the connection goes back to the pool when dropped
 ```
 
-## Event Notifications (POST_EVENT)
-
-```rust
-use firebirust::{Connection, EventAlerter};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-
-let conn = Connection::connect("firebird://...").unwrap();
-
-// Create event alerter
-let alerter = EventAlerter::new(&conn, vec!["my_event", "other_event"]).unwrap();
-
-let running = Arc::new(AtomicBool::new(true));
-let running_clone = running.clone();
-
-// Start listening with callback
-alerter.start(move |event_name, count| {
-    println!("Event '{}' fired {} times", event_name, count);
-});
-
-// In another connection, post an event
-// POST_EVENT 'my_event';
-
-// Stop listening
-running.store(false, Ordering::SeqCst);
-alerter.stop();
-```
-
-## Wire Compression
-
-Wire compression reduces network bandwidth using zlib. Enable it via URL parameter:
-
-```rust
-let mut conn = Connection::connect(
-    "firebird://SYSDBA:masterkey@localhost/database.fdb?compress=true"
-).unwrap();
-```
-
-Compression is automatically negotiated during connection handshake. It's especially useful for:
-- Large result sets
-- Slow network connections
-- Blob transfers
+Whatever was left open in a returned connection is rolled back before anyone else gets it.
 
 ## Async/Await
 
@@ -419,36 +426,33 @@ rolled back before anyone else gets it; if the server does not confirm, the conn
 while its connection was being opened keeps the slot until it is open, and leaves it in the pool: `max_size` is never
 exceeded. `close` ends every `get` in progress at once, even if the server does not answer.
 
-## Column Metadata (Statement Description)
-
-Get detailed metadata about query result columns:
+## Event Notifications (POST_EVENT)
 
 ```rust
-use firebirust::{Connection, ColumnInfo};
+use firebirust::EventAlerter;
 
-let mut conn = Connection::connect("firebird://...").unwrap();
-let mut stmt = conn.prepare("SELECT id, name, salary FROM employees").unwrap();
+let mut alerter = EventAlerter::new("firebird://SYSDBA:masterkey@localhost/database.fdb");
+alerter.register(&["my_event", "other_event"])?; // up to 15
+alerter.start(|name, count| {
+    println!("Event '{}' fired {} times", name, count);
+})?;
 
-// Get column metadata (DB-API 2.0 style description)
-let columns: Vec<ColumnInfo> = stmt.description();
+// ... in another connection: POST_EVENT 'my_event', and then a commit
 
-for col in &columns {
-    println!("Column: {}", col.name);
-    println!("  Type: {} (code: {})", col.type_name(), col.type_code);
-    println!("  Nullable: {}", col.nullable);
-    println!("  Table: {}", col.table_name);
-    if let Some(precision) = col.precision {
-        println!("  Precision: {}, Scale: {}", precision, col.scale);
-    }
+alerter.stop()?;
+```
+
+It uses a connection and a thread of its own.
+
+## Column Metadata
+
+```rust
+let mut stmt = conn.prepare("SELECT id, name, email FROM users")?;
+
+for col in stmt.description() {
+    println!("{}: {}, nullable: {}", col.name, col.type_name(), col.nullable);
 }
-
-// Execute query and get row count
-let rows = stmt.query(()).unwrap();
-println!("Rows affected/fetched: {}", stmt.rowcount());
-
-// Simple column info
-println!("Column count: {}", stmt.column_count());
-println!("Column names: {:?}", stmt.column_names());
+println!("{} columns: {:?}", stmt.column_count(), stmt.column_names());
 ```
 
 ### ColumnInfo Fields
@@ -466,57 +470,57 @@ println!("Column names: {:?}", stmt.column_names());
 | `table_name` | String | Table name |
 | `owner_name` | String | Owner name |
 
+## Schema Export
+
+`extract_ddl` returns the SQL that creates the schema of the database: domains, tables, procedures, triggers and so on.
+
+```rust
+let sql: String = conn.extract_ddl()?;
+std::fs::write("schema.sql", sql)?;
+```
+
 ## Supported Data Types
 
 | Firebird Type | Rust Type |
 |---------------|-----------|
-| SMALLINT | i16 |
-| INTEGER | i32 |
-| BIGINT | i64 |
-| INT128 | i128 (Firebird 4+) |
-| FLOAT | f32 |
-| DOUBLE PRECISION | f64 |
-| DECIMAL/NUMERIC | rust_decimal::Decimal |
-| DEC64/DEC128 | rust_decimal::Decimal (Firebird 4+) |
-| CHAR/VARCHAR | String |
+| SMALLINT, INTEGER, BIGINT | i16, i32, i64 |
+| INT128 (Firebird 4+) | i128 |
+| NUMERIC, DECIMAL | rust_decimal::Decimal |
+| DECFLOAT(16), DECFLOAT(34) (Firebird 4+) | rust_decimal::Decimal |
+| FLOAT, DOUBLE PRECISION | f32, f64 |
+| CHAR, VARCHAR | String |
+| BINARY, VARBINARY (`CHARACTER SET OCTETS`) | Vec\<u8\> |
+| BLOB | Vec\<u8\> or String |
+| BOOLEAN | bool |
 | DATE | chrono::NaiveDate |
 | TIME | chrono::NaiveTime |
 | TIMESTAMP | chrono::NaiveDateTime |
-| TIME WITH TIME ZONE | chrono::NaiveTime (Firebird 4+) |
-| TIMESTAMP WITH TIME ZONE | chrono::NaiveDateTime (Firebird 4+) |
-| BLOB | Vec\<u8\> |
-| BOOLEAN | bool |
+| TIME WITH TIME ZONE (Firebird 4+) | (chrono::NaiveTime, chrono_tz::Tz), only for reading |
+| TIMESTAMP WITH TIME ZONE (Firebird 4+) | chrono::DateTime\<chrono_tz::Tz\> |
 
-## URL Parameters
+- Ask for `Option<T>` when the column can be NULL.
+- Converting between integer types is checked: a value that does not fit is an error.
+- `Decimal` holds 28 digits. A NUMERIC or DECFLOAT with more than that is an error: use a `CAST` to text in the query.
+- The contents of ARRAY columns are not supported.
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `role` | "" | SQL role name |
-| `timezone` | "" | Session timezone |
-| `wire_crypt` | "true" | Enable wire encryption |
-| `auth_plugin_name` | "Srp256" | Authentication plugin |
-| `page_size` | "4096" | Database page size (for create) |
-| `compress` | "false" | Enable wire compression |
+## Errors
 
-## Performance
+Every function returns `firebirust::Error`, which implements `std::error::Error`. Errors from the server carry the message
+and the SQLCODE:
 
-Against the Go driver (`joroberto/firebird-go` `53e5087`), Firebird 5.0.4, median in ms, December 2026. "Network": Windows
-client, about 3.5 ms away. "Same machine": Linux client next to the server, which shows the cost of the driver itself.
+```rust
+use firebirust::Error;
 
-| Test | Network: Go | Network: Rust | Same machine: Go | Same machine: Rust |
-|------|---:|---:|---:|---:|
-| 300 short queries with 5 joins | 1149 | 1135 | 66 | 45 |
-| 100 queries without reusing `prepare` | 2460 | 1470 | 130 | 100 |
-| 8 connections, 529,046 rows | 2098 | 2023 | 1414 | 1214 |
-| 5 joins, 72,132 rows | 558 | 549 | 511 | 505 |
-| 20,000 rows with `execute_many`: insert / update | 573 / 455 | 508 / 366 | 398 / 253 | 391 / 240 |
-| 20,000 rows with `EXECUTE BLOCK`: insert / update | 1409 / 1108 | 1417 / 1095 | 445 / 300 | 416 / 313 |
-| Write 10 BLOBs of 1 MB | 2660 | 691 | 344 | 225 |
+match conn.execute("INSERT INTO users (id, name) VALUES (?, ?)", (1, "John")) {
+    Err(Error::FirebirdError(e)) => println!("{}: {}", e.sql_code, e.message),
+    Err(e) => println!("{e}"),
+    Ok(()) => {}
+}
+```
 
-Best options of each driver. Differences of up to 5% are noise. On Linux the Rust program uses `mimalloc` (see below). The
-programs and the full tables are in `cmd/bench-rust` of `escola-firebird-tools`.
+After an error, `conn.is_broken()` tells whether the connection can still be used.
 
-### Linux with musl: choose the allocator
+## Linux with musl: choose the allocator
 
 The memory allocator of musl is slow and makes threads wait for each other. In a program built for
 `x86_64-unknown-linux-musl`, with 8 connections reading at the same time, it doubles the time (2326 ms against 1214) and
