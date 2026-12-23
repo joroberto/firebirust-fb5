@@ -34,6 +34,36 @@ pub enum Error {
     PoolError(String),
 }
 
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::IoError(e) => write!(f, "{e}"),
+            Error::FirebirdError(e) => write!(f, "{}", e.message.trim_end()),
+            Error::ValueError(e) => write!(f, "{}", e.message),
+            Error::ParamError(e) => write!(f, "{}", e.message),
+            Error::UrlError(e) => write!(f, "{e}"),
+            Error::PoolTimeout => write!(f, "no connection became available in the pool in time"),
+            Error::PoolError(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl error::Error for Error {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Error::IoError(e) => Some(e),
+            Error::UrlError(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn an_error_converts_to_the_standard_one_with_the_message_of_the_server() {
+    let boxed: Box<dyn error::Error> = Error::FirebirdError(FirebirdError::new("violation of KEY\n", -803)).into();
+    assert_eq!(boxed.to_string(), "violation of KEY");
+}
+
 impl From<UrlError> for Error {
     fn from(err: UrlError) -> Error {
         Error::UrlError(err)

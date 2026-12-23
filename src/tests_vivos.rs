@@ -4,7 +4,7 @@
 //! servidor (padrao `/tmp`), `ISC_USER` e `ISC_PASSWORD` sao o usuario e a senha.
 
 use crate::wireprotocol::{NEWEST_PROTOCOL, OLDEST_PROTOCOL};
-use crate::{Connection, Error, PFLAG_COMPRESS};
+use crate::{BatchPhase, BatchTransaction, Connection, Error, PFLAG_COMPRESS, Param};
 use std::env;
 use std::ops::ControlFlow::{Break, Continue};
 use std::thread;
@@ -193,6 +193,182 @@ fn vivo_query_each_matches_query_and_leaves_nothing_open() {
     let end = conn.prepare("UPDATE G SET N = 2").unwrap().query_each((), |_| Ok(Continue(()))).unwrap();
     assert_eq!((end.rows, end.finished), (0, true));
     assert_eq!(open_transactions(&mut conn), 0);
+}
+
+const EVERY_TYPE: &str = "ID INTEGER NOT NULL PRIMARY KEY, S SMALLINT, I INTEGER, L BIGINT, H INT128, F FLOAT, \
+    D DOUBLE PRECISION, DT DATE, TM TIME, TS TIMESTAMP, Z TIMESTAMP WITH TIME ZONE, B BOOLEAN, N NUMERIC(18, 4), \
+    C CHAR(6), V VARCHAR(400), X VARCHAR(20) CHARACTER SET OCTETS, T BLOB SUB_TYPE TEXT, R BLOB SUB_TYPE BINARY";
+
+/// Uma linha de cada tipo; algumas colunas nulas, textos com acento, espacos no fim e byte zero.
+fn row_of_every_type(id: i32) -> Vec<Param> {
+    use chrono::TimeZone;
+    let day = chrono::NaiveDate::from_ymd_opt(1900 + id % 200, 1 + id as u32 % 12, 28).unwrap();
+    let moment = day.and_hms_micro_opt(id as u32 % 24, 59, 7, 123_400).unwrap();
+    let zone: chrono_tz::Tz = "America/Sao_Paulo".parse().unwrap();
+    let sign = if id % 2 == 0 { 1 } else { -1 };
+    let texts = ["", " ", "fim com espaco  ", "acao: \u{e7}\u{e3}o \u{20ac}", "a\0b", "comum"];
+    let text = texts[id as usize % texts.len()];
+    let mut row = vec![
+        Param::Long(id),
+        Param::Short(sign * 32_000),
+        Param::Long(i32::from(sign) * (i32::MAX - id)),
+        if id % 3 == 0 { Param::Long(-id) } else { Param::Int64(i64::from(sign) * (i64::MAX - i64::from(id))) },
+        Param::Int128(i128::from(sign) * (i128::MAX / 3 - i128::from(id))),
+        Param::Float(id as f32 / 3.0),
+        Param::Double(f64::from(id) / 7.0),
+        Param::Date(day),
+        Param::Time(moment.time()),
+        Param::TimeStamp(moment),
+        Param::TimeStampTZ(zone.with_ymd_and_hms(2026, 1 + id as u32 % 12, 15, 12, 0, 0).unwrap()),
+        Param::Boolean(id % 2 == 0),
+        Param::Decimal(rust_decimal::Decimal::new(i64::from(sign) * i64::from(id) * 12_345, 4)),
+        Param::Text(["", "ab", "cd  ", "sextos"][id as usize % 4].into()),
+        Param::Text(text.into()),
+        Param::Blob(vec![0, 255, id as u8]),
+        Param::Text(text.repeat(id as usize % 50)),
+        Param::Blob(content(id as usize * 37 % 3000)),
+    ];
+    let null = 1 + id as usize % (row.len() - 1);
+    row[null] = Param::Null;
+    row
+}
+
+/// O lote nativo grava o mesmo que a gravacao linha a linha, em todos os tipos. A comparacao e do
+/// servidor. Protocolo 15 = sem lote nativo.
+#[test]
+fn vivo_execute_many_stores_the_same_as_one_row_at_a_time() {
+    let Some(db) = TestDb::new("lote") else { return };
+    let mut conn = db.connect("");
+    let columns: Vec<&str> = EVERY_TYPE.split(", ").filter_map(|c| c.trim_start().split(' ').next()).filter(|c| *c != "4)").collect();
+    let insert = |table: &str| format!("INSERT INTO {table} ({}) VALUES ({})", columns.join(", "), vec!["?"; columns.len()].join(", "));
+    let rows: Vec<Vec<Param>> = (0..600).map(row_of_every_type).collect();
+    assert_eq!(rows[0].len(), columns.len());
+
+    let cases = ["max_protocol=15", "max_protocol=16", "max_protocol=17&compress=true", "max_protocol=19", "compress=true"];
+    conn.execute_batch(&format!("CREATE TABLE UMA ({EVERY_TYPE})")).unwrap();
+    for i in 0..cases.len() {
+        conn.execute_batch(&format!("CREATE TABLE LOTE{i} ({EVERY_TYPE})")).unwrap();
+    }
+    {
+        let mut trans = conn.transaction().unwrap();
+        let mut stmt = trans.prepare(&insert("UMA")).unwrap();
+        for row in &rows {
+            stmt.query(&row[..]).unwrap();
+        }
+        drop(stmt);
+        trans.commit().unwrap();
+    }
+    thread::scope(|scope| {
+        for (i, options) in cases.iter().enumerate() {
+            let (db, rows, insert, columns) = (&db, &rows, &insert, &columns);
+            scope.spawn(move || {
+                let mut conn = db.connect(options);
+                let mut stmt = conn.prepare(&insert(&format!("LOTE{i}"))).unwrap();
+                let summary = stmt.execute_many(rows.iter().map(|r| &r[..])).unwrap_or_else(|e| panic!("{options}: {e:?}"));
+                assert_eq!(summary.affected, vec![Some(1); rows.len()], "{options}");
+                assert!(summary.cleanup_error.is_none(), "{options}");
+                drop(stmt);
+                let same: Vec<String> = columns
+                    .iter()
+                    .map(|c| match *c {
+                        // BLOB compara pelo conteudo; texto, tambem pelo tamanho (espacos no fim)
+                        "T" | "R" => format!("CAST(A.{c} AS VARBINARY(8000)) IS NOT DISTINCT FROM CAST(B.{c} AS VARBINARY(8000)) AND OCTET_LENGTH(A.{c}) IS NOT DISTINCT FROM OCTET_LENGTH(B.{c})"),
+                        "C" | "V" | "X" => format!("A.{c} IS NOT DISTINCT FROM B.{c} AND OCTET_LENGTH(A.{c}) IS NOT DISTINCT FROM OCTET_LENGTH(B.{c})"),
+                        _ => format!("A.{c} IS NOT DISTINCT FROM B.{c}"),
+                    })
+                    .collect();
+                for (c, condition) in columns.iter().zip(&same) {
+                    let sql = format!("SELECT COUNT(*) FROM UMA A JOIN LOTE{i} B ON B.ID = A.ID WHERE {condition}");
+                    let equal: i64 = conn.prepare(&sql).unwrap().query(()).unwrap().next().unwrap().get(0).unwrap();
+                    assert_eq!(equal, rows.len() as i64, "{options}: coluna {c} diferente");
+                }
+            });
+        }
+    });
+}
+
+/// Lotes que passam do limite de um envio e de uma execucao; linha recusada; transacao de quem
+/// chamou; o statement serve de novo depois de cada caso.
+#[test]
+fn vivo_execute_many_large_batches_errors_and_transactions() {
+    let Some(db) = TestDb::new("lote_grande") else { return };
+    let mut conn = db.connect("");
+    conn.execute_batch("CREATE TABLE T (ID INTEGER NOT NULL PRIMARY KEY, V VARCHAR(32765) CHARACTER SET OCTETS)").unwrap();
+    conn.execute_batch("CREATE TABLE S (TOTAL INTEGER)").unwrap();
+    conn.execute_batch("CREATE PROCEDURE SOMA (N INTEGER) AS BEGIN INSERT INTO S VALUES (:N); END").unwrap();
+    fn count(conn: &mut Connection, sql: &str) -> i64 {
+        conn.prepare(sql).unwrap().query(()).unwrap().next().unwrap().get(0).unwrap()
+    }
+    let total = "SELECT COUNT(*) FROM T";
+    let insert = "INSERT INTO T (ID, V) VALUES (?, ?)";
+
+    // 32.784 bytes por linha no servidor: 1.000 linhas sao 3 execucoes e 32 mensagens
+    let long = content(32_765);
+    let rows = |from: i32, n: i32| {
+        let long = &long[..];
+        (from..from + n).map(move |id| (id, if id % 100 == 0 { long } else { &long[..5] }))
+    };
+    let mut stmt = conn.prepare(insert).unwrap();
+    assert_eq!(stmt.execute_many(rows(0, 1000)).unwrap().affected, vec![Some(1); 1000]);
+    assert_eq!(stmt.affected_rows(), Some(1000));
+    // chave repetida na 2a execucao: nada das 1.000 fica
+    let repeated = rows(5000, 1000).map(|(id, v)| (if id == 5700 { 3 } else { id }, v));
+    let e = stmt.execute_many(repeated).unwrap_err();
+    assert_eq!((e.phase, e.row, e.affected.len()), (BatchPhase::Execute, Some(700), 700), "{e}");
+    assert_eq!((e.transaction, e.unknown), (BatchTransaction::RolledBack, None));
+    // e o statement serve de novo, em lote e avulso
+    assert_eq!(stmt.execute_many(rows(1000, 2)).unwrap().affected.len(), 2);
+    stmt.query((1002, &b"x"[..])).unwrap();
+    drop(stmt);
+    assert_eq!(count(&mut conn, total), 1003);
+    assert_eq!(count(&mut conn, "SELECT SUM(OCTET_LENGTH(V)) FROM T"), 11 * 32_765 + 991 * 5 + 1);
+
+    // UPDATE com contagens diferentes e DELETE
+    let mut stmt = conn.prepare("UPDATE T SET V = ? WHERE ID < ?").unwrap();
+    assert_eq!(stmt.execute_many([("a", 0), ("b", 7), ("c", 20)]).unwrap().affected, [Some(0), Some(7), Some(20)]);
+    drop(stmt);
+    let mut stmt = conn.prepare("DELETE FROM T WHERE ID = ?").unwrap();
+    assert_eq!(stmt.execute_many([(0,), (1,), (-1,)]).unwrap().affected, [Some(1), Some(1), Some(0)]);
+    drop(stmt);
+    conn.prepare("EXECUTE PROCEDURE SOMA(?)").unwrap().execute_many([(1,), (2,), (3,)]).unwrap();
+    assert_eq!(count(&mut conn, "SELECT SUM(TOTAL) FROM S"), 6);
+
+    // transacao de quem chamou: o erro nao a desfaz, o commit grava o que veio antes
+    let mut trans = conn.transaction().unwrap();
+    let mut stmt = trans.prepare(insert).unwrap();
+    stmt.execute_many(rows(6000, 10)).unwrap();
+    let e = stmt.execute_many([(7000, &b"a"[..]), (6001, b"b"), (7002, b"c")]).unwrap_err();
+    assert_eq!((e.row, e.transaction), (Some(1), BatchTransaction::LeftToCaller));
+    drop(stmt);
+    trans.commit().unwrap();
+    drop(trans);
+    assert_eq!(count(&mut conn, "SELECT COUNT(*) FROM T WHERE ID >= 6000"), 11);
+
+    // numero de parametros errado: o servidor recusa, nada fica gravado e a conexao segue boa
+    let e = conn.prepare(insert).unwrap().execute_many([(1,), (2,)]).unwrap_err();
+    assert_eq!(e.transaction, BatchTransaction::RolledBack, "{e:?}");
+    // valor que o lote nao aceita (BLOB grande) vai linha a linha
+    conn.execute_batch("CREATE TABLE G (ID INTEGER, B BLOB SUB_TYPE BINARY)").unwrap();
+    let big = content(70_000);
+    conn.prepare("INSERT INTO G VALUES (?, ?)").unwrap().execute_many([(1, &big[..]), (2, b"b")]).unwrap();
+    assert_eq!(count(&mut conn, "SELECT SUM(OCTET_LENGTH(B)) FROM G"), 70_001);
+    assert_eq!(count(&mut conn, total), 1012);
+    assert!(!conn.is_broken());
+}
+
+/// Texto comprido como parametro avulso, em volta do limite de um VARCHAR.
+#[test]
+fn vivo_long_text_parameters_reach_a_blob_whole() {
+    let Some(db) = TestDb::new("texto") else { return };
+    let mut conn = db.connect("");
+    conn.execute_batch("CREATE TABLE T (ID INTEGER, B BLOB SUB_TYPE TEXT)").unwrap();
+    for size in [32_764, 32_765, 32_766, 32_767, 32_768, 40_000, 65_535] {
+        let text: String = (0..size).map(|i| char::from(b'a' + (i * 7 + i / 251) as u8 % 26)).collect();
+        conn.execute("INSERT INTO T VALUES (?, ?)", (size, &text[..])).unwrap_or_else(|e| panic!("{size}: {e}"));
+        let mut stmt = conn.prepare("SELECT B FROM T WHERE ID = ?").unwrap();
+        let back: String = stmt.query((size,)).unwrap().next().unwrap().get(0).unwrap();
+        assert!(back == text, "{size}: voltou {} bytes", back.len());
+    }
 }
 
 /// BLOB com pedacos vazios no meio; BLOB que nao existe; transacao que nao existe. Depois de cada

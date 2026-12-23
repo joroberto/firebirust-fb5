@@ -61,7 +61,7 @@ pub use crate::param::ToSqlParam;
 pub use crate::pool::{ConnectionPool, PoolOptions, PoolGuard};
 pub use crate::row::Row;
 pub use crate::cellvalue::CellValue;
-pub use crate::statement::{ColumnInfo, QueryEnd, Statement};
+pub use crate::statement::{BatchError, BatchPhase, BatchSummary, BatchTransaction, ColumnInfo, QueryEnd, Statement};
 pub use crate::transaction::{IsolationLevel, LockWait, TransactionOptions};
 
 // Column type
@@ -284,6 +284,11 @@ pub(crate) const OP_CLOSE_BLOB: u32 = 39;
 pub(crate) const OP_INFO_DATABASE: u32 = 40;
 pub(crate) const OP_INFO_TRANSACTION: u32 = 42;
 pub(crate) const OP_BATCH_SEGMENTS: u32 = 44;
+pub(crate) const OP_BATCH_CREATE: u32 = 99;
+pub(crate) const OP_BATCH_MSG: u32 = 100;
+pub(crate) const OP_BATCH_EXEC: u32 = 101;
+pub(crate) const OP_BATCH_RLS: u32 = 102;
+pub(crate) const OP_BATCH_CS: u32 = 103;
 pub(crate) const OP_QUE_EVENTS: u32 = 48;
 pub(crate) const OP_CANCEL_EVENTS: u32 = 49;
 pub(crate) const OP_COMMIT_RETAINING: u32 = 50;

@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use super::conn_params::ConnParams;
 use super::error::Error;
 use super::params::Params;
-use super::statement::{DSQL_CLOSE, Statement};
+use super::statement::{BatchEnd, DSQL_CLOSE, Statement};
 use super::transaction::*;
 use super::wireprotocol::*;
 use super::xsqlvar::XSQLVar;
@@ -526,6 +526,23 @@ impl Connection {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_set_protocol(&self, version: i32) {
+        self.wp.borrow_mut().protocol_version = version;
+    }
+
+    /// O servidor passa a responder a cada pedido.
+    #[cfg(test)]
+    pub(crate) fn test_no_lazy(&self) {
+        self.wp.borrow_mut().accept_type = PTYPE_BATCH_SEND;
+    }
+
+    /// Ha uma resposta adiada por ler.
+    #[cfg(test)]
+    pub(crate) fn test_add_lazy_response(&self) {
+        self.wp.borrow_mut().lazy_response_count += 1;
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_break(&self) {
         self.wp.borrow_mut().mark_channel_failed();
     }
@@ -590,6 +607,70 @@ impl Connection {
                 wp.end_cleanup();
             }
         }
+    }
+
+    // methods for `execute_many`
+
+    pub(crate) fn has_native_batch(&self) -> bool {
+        self.wp.borrow().protocol_version >= 16
+    }
+
+    pub(crate) fn _open_batch(&self, stmt_handle: i32, blr: &[u8], length: usize, open: &mut bool) -> Result<(), Error> {
+        self.wp.borrow_mut().open_batch(stmt_handle, blr, length, open)
+    }
+
+    pub(crate) fn _execute_batch_group(
+        &self,
+        stmt_handle: i32,
+        trans_handle: i32,
+        rows: std::ops::Range<usize>,
+        per_packet: usize,
+        executing: &mut bool,
+        append_message: impl Fn(usize, &mut Vec<u8>),
+    ) -> Result<BatchState, Error> {
+        let mut wp = self.wp.borrow_mut();
+        wp.execute_batch_group(stmt_handle, trans_handle, rows, per_packet, executing, append_message)
+    }
+
+    /// Solta o lote aberto em `stmt_handle`, se ha um, e encerra a transacao padrao como `how`
+    /// manda, num envio so. Devolve a falha ao soltar e o resultado do encerramento. Rollback
+    /// recusado inutiliza a conexao: soltar o canal faz o servidor desfazer.
+    pub(crate) fn end_batch(&self, stmt_handle: Option<i32>, how: BatchEnd) -> (Option<Error>, Result<(), Error>) {
+        let trans = self.trans_handle.get();
+        let mut wp = self.wp.borrow_mut();
+        let nothing_to_end = if how == BatchEnd::Keep { stmt_handle.is_none() } else { trans < 0 };
+        if wp.channel_failed() || nothing_to_end {
+            return (None, Ok(()));
+        }
+        if let Some(stmt_handle) = stmt_handle {
+            wp.pack_batch_release(stmt_handle);
+        }
+        if how == BatchEnd::Rollback {
+            wp.begin_leftovers();
+        }
+        let asked = match how {
+            BatchEnd::Commit => wp.op_commit(trans),
+            BatchEnd::Rollback => wp.op_rollback(trans),
+            // So para puxar a resposta do lote solto, que o servidor adia.
+            BatchEnd::Keep => wp.op_info_database(&[ISC_INFO_END]),
+        };
+        if let Err(e) = asked {
+            return (None, Err(e));
+        }
+        let released = stmt_handle.and_then(|_| wp.op_response().err());
+        if wp.channel_failed() {
+            return (None, released.map_or(Ok(()), Err));
+        }
+        let ended = wp.op_response().map(|_| ());
+        wp.end_cleanup();
+        if how == BatchEnd::Rollback && ended.is_err() {
+            wp.mark_channel_failed();
+        } else if how != BatchEnd::Keep && ended.is_ok() {
+            self.trans_handle.set(-1);
+            self.held.set(false);
+            self.dirty.set(false);
+        }
+        (released, ended)
     }
 
     // methods for Transaction

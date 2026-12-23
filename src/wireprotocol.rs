@@ -35,7 +35,7 @@ use super::xsqlvar::XSQLVar;
 use super::*;
 
 const PLUGIN_NAME_LIST: &str = "Srp256,Srp";
-const BUFFER_LEN: u32 = 8192;
+pub(crate) const BUFFER_LEN: u32 = 8192;
 const MAX_CHAR_LENGTH: usize = 32767;
 const BLOB_SEGMENT_SIZE: usize = 32000;
 /// Gravacao de BLOB: bytes por envio.
@@ -455,6 +455,16 @@ impl Batch {
             None => Ok(self),
         }
     }
+}
+
+/// O que o servidor fez com um grupo de linhas de `execute_many`.
+pub(crate) struct BatchState {
+    /// Por linha executada com sucesso; `None` = contagem desconhecida.
+    pub(crate) affected: Vec<Option<usize>>,
+    /// A linha (dentro do grupo) em que ele parou.
+    pub(crate) failure: Option<(usize, Error)>,
+    /// Uma mensagem que ele nao guardou: executou menos linhas do que foi mandado.
+    pub(crate) message_error: Option<Error>,
 }
 
 /// Falha de protocolo (servidor fora do esperado): erro comum, nunca panic.
@@ -1031,6 +1041,165 @@ impl WireProtocol {
             let _ = self.op_response();
         }
         self.end_cleanup();
+    }
+
+    /// Prazo das respostas que ainda se espera depois de um erro; volte com `end_cleanup`.
+    pub(crate) fn begin_leftovers(&mut self) {
+        self.channel.ensure_read_timeout(LEFTOVER_TIMEOUT);
+    }
+
+    /// Abre o lote nativo no statement. `open` diz se o servidor o aceitou. `Ok` sem `open` =
+    /// formato recusado, com o canal bom e nenhuma linha enviada.
+    pub(crate) fn open_batch(&mut self, stmt_handle: i32, blr: &[u8], length: usize, open: &mut bool) -> Result<(), Error> {
+        debug_print!("op_batch_create()");
+        self.pack_u32(OP_BATCH_CREATE);
+        self.pack_u32(stmt_handle as u32);
+        self.pack_bytes(blr);
+        self.pack_u32(length as u32);
+        self.pack_bytes(&[1, 2, 4, 0, 0, 0, 1, 0, 0, 0]); // versao 1; TAG_RECORD_COUNTS = 1
+        let lazy = self.is_lazy();
+        if lazy {
+            // O servidor adia a resposta do lote: este pedido a puxa.
+            self.op_info_database(&[ISC_INFO_END])?;
+        } else {
+            self.send_packets()?;
+        }
+        let created = self.op_response();
+        *open = created.is_ok();
+        if self.channel.is_failed() {
+            return created.map(|_| ());
+        }
+        if lazy {
+            self.op_response()?;
+        }
+        Ok(())
+    }
+
+    /// Monta o pedido sem enviar: sai junto com o proximo.
+    pub(crate) fn pack_batch_release(&mut self, stmt_handle: i32) {
+        self.pack_u32(OP_BATCH_RLS);
+        self.pack_u32(stmt_handle as u32);
+    }
+
+    /// Manda as linhas de `rows` (ate `per_packet` por mensagem) e as executa. `executing` = o
+    /// pedido de execucao saiu; dai em diante um `Err` deixa as linhas indeterminadas.
+    pub(crate) fn execute_batch_group(
+        &mut self,
+        stmt_handle: i32,
+        trans_handle: i32,
+        rows: std::ops::Range<usize>,
+        per_packet: usize,
+        executing: &mut bool,
+        append_message: impl Fn(usize, &mut Vec<u8>),
+    ) -> Result<BatchState, Error> {
+        debug_print!("op_batch_msg()");
+        self.channel.ensure_write_timeout(SEND_TIMEOUT);
+        let lazy = self.is_lazy();
+        let mut deferred = 0;
+        for start in rows.clone().step_by(per_packet) {
+            let end = rows.end.min(start + per_packet);
+            self.pack_u32(OP_BATCH_MSG);
+            self.pack_u32(stmt_handle as u32);
+            self.pack_u32((end - start) as u32);
+            for row in start..end {
+                append_message(row, &mut self.write_buf);
+            }
+            if !lazy {
+                self.send_packets()?;
+                self.op_response()?;
+                continue;
+            }
+            deferred += 1;
+            // A ultima mensagem sai junto com o pedido de execucao.
+            if end < rows.end {
+                self.send_packets()?;
+            }
+        }
+        *executing = true;
+        self.pack_u32(OP_BATCH_EXEC);
+        self.pack_u32(stmt_handle as u32);
+        self.pack_u32(trans_handle as u32);
+        self.send_packets()?;
+        self.channel.restore_timeouts();
+
+        // As confirmacoes das mensagens vem antes da resposta da execucao. O erro de uma delas
+        // nunca e descartado, e a execucao ainda responde depois dele.
+        let mut message_error = None;
+        for _ in 0..deferred {
+            if let Err(e) = self.op_response() {
+                if self.channel.is_failed() {
+                    return Err(e);
+                }
+                message_error.get_or_insert(e);
+            }
+        }
+        match self.next_opcode()? {
+            OP_BATCH_CS => self.read_batch_state(stmt_handle, rows.len(), message_error),
+            OP_RESPONSE => {
+                self.parse_op_response()?;
+                self.channel.mark_failed();
+                Err(protocol_error("execucao do lote respondida sem o estado das linhas"))
+            }
+            _ => {
+                self.channel.mark_failed();
+                Err(protocol_error("opcode inesperado na resposta do lote"))
+            }
+        }
+    }
+
+    /// Le o estado de um lote de `sent` linhas, que para na primeira com erro. Tudo o que ele diz e
+    /// conferido: incoerencia inutiliza o canal.
+    fn read_batch_state(&mut self, stmt_handle: i32, sent: usize, message_error: Option<Error>) -> Result<BatchState, Error> {
+        const BARE: &str = "linha recusada pelo servidor, sem detalhe";
+        let handle = self.read_u32()? as i32;
+        let processed = self.read_u32()? as usize;
+        let counts = self.read_u32()? as usize;
+        let detailed = self.read_u32()? as usize;
+        let bare = self.read_u32()? as usize;
+        let one_failure_at_most = matches!((detailed, bare), (0, 0) | (1, 0) | (0, 1));
+        if handle != stmt_handle || processed > sent || counts != processed || !one_failure_at_most {
+            return self.incoherent_batch_state();
+        }
+        let mut affected = Vec::with_capacity(processed);
+        let mut last_failed = false;
+        for row in 0..processed {
+            affected.push(match self.read_u32()? as i32 {
+                -2 => None, // executada; contagem desconhecida
+                -1 if row + 1 == processed => {
+                    last_failed = true;
+                    None
+                }
+                n if n >= 0 => Some(n as usize),
+                _ => return self.incoherent_batch_state(),
+            });
+        }
+        let mut failure = None;
+        if detailed + bare == 1 {
+            let row = self.read_u32()? as usize;
+            let (message, sql_code) = if detailed == 1 {
+                let (_, sql_code, message) = self.parse_status_vector()?;
+                (message, sql_code)
+            } else {
+                (BARE.to_owned(), 0)
+            };
+            if row + 1 != processed {
+                return self.incoherent_batch_state();
+            }
+            failure = Some((row, Error::FirebirdError(FirebirdError::new(&message, sql_code))));
+        } else if last_failed {
+            failure = Some((processed - 1, protocol_error(BARE)));
+        }
+        if failure.is_some() {
+            affected.pop(); // a que falhou
+        } else if processed < sent && message_error.is_none() {
+            return self.incoherent_batch_state();
+        }
+        Ok(BatchState { affected, failure, message_error })
+    }
+
+    fn incoherent_batch_state(&mut self) -> Result<BatchState, Error> {
+        self.channel.mark_failed();
+        Err(protocol_error("estado do lote incoerente com as linhas enviadas"))
     }
 
     /// Le as `n` respostas de um grupo, todas; devolve o primeiro erro.

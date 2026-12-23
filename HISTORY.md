@@ -11,6 +11,9 @@
   is used; the connection used to go on unencrypted.
 
 - New `Statement::query_each`: rows one at a time, with the memory of a single batch.
+- New `Statement::execute_many`: many rows in one call, through the native batch of Firebird 4+.
+- `&[Param]` is accepted as the list of parameters, with any number of columns.
+- `Error` implements `Display` and `std::error::Error`: `?` works in functions that return `Box<dyn Error>`.
 - Negative numbers in server messages keep their sign (`SQL error code = -204`, it was 4294967092).
 
 ### Performance (same results, same API)

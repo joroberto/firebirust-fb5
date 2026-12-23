@@ -94,6 +94,25 @@ println!("{} rows, read to the end: {}", end.rows, end.finished);
   matters when reading a row has an effect (`GEN_ID`, a procedure that writes). To lock row by row use
   `FOR UPDATE WITH LOCK`.
 
+### Many rows at once: `execute_many`
+
+```rust
+let rows = [(1, "one"), (2, "two"), (3, "three")];
+let summary = conn.prepare("INSERT INTO T (ID, NAME) VALUES (?, ?)")?.execute_many(rows)?;
+println!("{:?}", summary.affected);   // [Some(1), Some(1), Some(1)]
+```
+
+- Accepts INSERT, UPDATE, DELETE and EXECUTE PROCEDURE without output columns. From Firebird 4 on the rows travel
+  together (native batch); otherwise, or when a value does not fit (a text or BLOB over 32,765 bytes, a column that mixes
+  types), they go one at a time, with the same result.
+- With autocommit it is all or nothing: one commit at the end, or everything rolled back. It is refused when the
+  connection has uncommitted work from other statements. In your own transaction, you commit or roll back.
+- It stops at the first refused row. `BatchError` tells the `phase`, the `row`, the counts of the rows before it, which
+  rows may or may not have run (`unknown`) and what happened to the `transaction`: `RolledBack` (safe to repeat),
+  `LeftToCaller` or `Unknown` (the connection was lost: check the database before repeating).
+- Rows are tuples of up to 11 values, or `&[Param]` with any number of them. They are all converted in memory before the
+  first one is sent: for millions, call it in parts inside a transaction.
+
 ### Execute SQL
 
 ```rust

@@ -19,7 +19,7 @@
 // THE SOFTWARE.
 
 use super::error::Error;
-use super::param::ToSqlParam;
+use super::param::{Param, ToSqlParam};
 use super::statement::Statement;
 use super::statement_async::StatementAsync;
 
@@ -63,6 +63,19 @@ impl Params for &[&dyn ToSqlParam] {
 
 // Manual impls for the empty and singleton tuple, although the rest are covered
 // by macros.
+/// Lista de valores montada em tempo de execucao, com qualquer quantidade de colunas.
+impl Sealed for &[Param] {}
+impl Params for &[Param] {
+    fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<(), Error> {
+        let params: Vec<&dyn ToSqlParam> = self.iter().map(|p| p as &dyn ToSqlParam).collect();
+        stmt.bind_parameters(&params)
+    }
+    fn __bind_in_async(self, stmt: &mut StatementAsync<'_>) -> Result<(), Error> {
+        let params: Vec<&dyn ToSqlParam> = self.iter().map(|p| p as &dyn ToSqlParam).collect();
+        stmt.bind_parameters(&params)
+    }
+}
+
 impl Sealed for () {}
 impl Params for () {
     #[inline]

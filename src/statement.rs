@@ -32,6 +32,12 @@ use super::*;
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
 
+mod batch;
+#[cfg(test)]
+mod batch_tests;
+pub(crate) use batch::BatchEnd;
+pub use batch::{BatchError, BatchPhase, BatchSummary, BatchTransaction};
+
 pub(crate) const DSQL_CLOSE: i32 = 1;
 const DSQL_DROP: i32 = 2;
 
