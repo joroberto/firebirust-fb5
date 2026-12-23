@@ -200,8 +200,12 @@ impl Connection {
         self.dirty.set(false);
         // Rollback recusado: a transacao antiga segue aberta aqui. A conexao e descartada; soltar
         // o canal faz o servidor desfazer.
-        if self.end_default(false).is_err() {
-            self.wp.borrow_mut().mark_channel_failed();
+        self.wp.borrow_mut().begin_cleanup();
+        let ended = self.end_default(false);
+        let mut wp = self.wp.borrow_mut();
+        match ended {
+            Ok(()) => wp.end_cleanup(),
+            Err(_) => wp.mark_channel_failed(),
         }
     }
 

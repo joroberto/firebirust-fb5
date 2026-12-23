@@ -636,6 +636,20 @@ mod tests_behavior {
         assert_eq!(again.test_next_response_handle(), 9, "rollback nao foi enviado ao devolver");
     }
 
+    /// Servidor que nao responde ao rollback: a devolucao desiste no prazo curto de limpeza, nao no
+    /// do socket (que pode nem existir), descarta a conexao e libera a vaga.
+    #[test]
+    fn returning_a_connection_to_a_mute_server_frees_the_slot_in_the_cleanup_deadline() {
+        let connector: Connector = Arc::new(|_| Ok(connection(Vec::new())));
+        let pool = ConnectionPool::with_connector("x", PoolOptions::new().max_size(1), connector).unwrap();
+        let guard = pool.get().unwrap();
+        guard.test_set_default(11);
+        let started = Instant::now();
+        drop(guard);
+        assert!(started.elapsed() < Duration::from_millis(2700), "{:?}", started.elapsed());
+        assert_eq!((pool.available_count(), pool.in_use_count()), (0, 0));
+    }
+
     /// Rollback recusado pelo servidor: a transacao antiga continua aberta nessa conexao, que nao
     /// pode ir para o proximo.
     #[test]
