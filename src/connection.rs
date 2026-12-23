@@ -51,7 +51,8 @@ pub struct Connection {
     interrupted: std::cell::RefCell<Arc<AtomicBool>>,
     /// Erro do comando em curso que deixou aberta a transacao padrao, com o trabalho de outro.
     failure: std::cell::RefCell<Option<String>>,
-    /// O mesmo erro, depois que se perdeu com a future largada: o proximo `commit` o devolve.
+    /// O mesmo erro, depois que se perdeu com a future largada. Ate chegar a alguem pelo `commit`, ou
+    /// ate o `rollback`, nada mais roda na transacao padrao.
     unseen: std::cell::RefCell<Option<String>>,
     conn_params: ConnParams,
     conn_options: HashMap<String, String>,
@@ -136,6 +137,7 @@ impl Connection {
 
     /// Transacao padrao, aberta agora se ainda nao ha (READ COMMITTED + REC_VERSION).
     pub(crate) fn default_trans(&self) -> Result<i32, Error> {
+        self.check_unseen()?;
         let current = self.trans_handle.get();
         if current >= 0 {
             return Ok(current);
@@ -170,9 +172,6 @@ impl Connection {
     pub(crate) fn join_pending_work(&self) -> Result<(), Error> {
         if self.dirty.get() && !self.held.get() {
             self.check_interrupt()?;
-            if let Some(failure) = &*self.unseen.borrow() {
-                return Err(self.tell(failure.clone()));
-            }
             self.interrupted.take();
         }
         Ok(())
@@ -182,17 +181,27 @@ impl Connection {
     /// aberta, talvez com parte do que ele gravou, e quem chamou decide.
     pub(crate) fn autocommit_failed(&self, error: &Error) {
         let given_up = matches!(error, Error::IoError(e) if e.kind() == std::io::ErrorKind::Interrupted);
-        if self.has_pending_work() && !given_up {
-            self.failure.borrow_mut().get_or_insert_with(|| error.to_string());
+        if self.has_pending_work() && !given_up && self.unseen.borrow().is_none() {
+            self.failure.replace(Some(error.to_string()));
         }
         self.release_default_if_clean();
     }
 
-    /// Conta um erro que ninguem viu. Enquanto nao chegar a quem pediu, volta a ser contado.
-    fn tell(&self, failure: String) -> Error {
+    fn check_unseen(&self) -> Result<(), Error> {
+        let unseen = self.unseen.borrow();
+        let Some(failure) = unseen.as_ref().filter(|_| !self.is_broken()) else { return Ok(()) };
         let message = format!("um comando largado falhou nesta transacao, que segue aberta (commit ou rollback): {failure}");
-        self.failure.replace(Some(failure));
-        Error::FirebirdError(super::error::FirebirdError::new(&message, 0))
+        Err(Error::FirebirdError(super::error::FirebirdError::new(&message, 0)))
+    }
+
+    /// `commit` da versao assincrona e se ele devolveu o erro que ninguem viu: quem o receber chama
+    /// [`Self::failure_was_seen`].
+    pub(crate) fn commit_or_tell(&self) -> (Result<(), Error>, bool) {
+        (self.commit(), self.unseen.borrow().is_some())
+    }
+
+    pub(crate) fn failure_was_seen(&self) {
+        self.unseen.take();
     }
 
     /// Comeca um comando de quem pode larga-lo no meio, avisando por `interrupted`.
@@ -307,14 +316,14 @@ impl Connection {
     }
 
     /// Encerra a transacao padrao (commit ou rollback final, sem retaining). Sem transacao: nada. O
-    /// commit antes devolve, uma vez, o erro que ninguem viu.
+    /// commit antes devolve o erro que ninguem viu.
     fn end_default(&self, commit: bool) -> Result<(), Error> {
         let handle = self.trans_handle.get();
         if handle < 0 {
             return Ok(());
         }
-        if commit && let Some(failure) = self.unseen.take() {
-            return Err(self.tell(failure));
+        if commit {
+            self.check_unseen()?;
         }
         let mut wp = self.wp.borrow_mut();
         if commit {

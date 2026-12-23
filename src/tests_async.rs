@@ -611,7 +611,7 @@ fn an_error_nobody_saw_is_told_by_the_next_commit() {
     let refused = || response(0, &crate::wireprotocol::fluxo_de_fio::gds_error());
     let told = |result: Result<(), Error>, conn: &ConnectionAsync| {
         let message = result.unwrap_err().to_string();
-        assert!(message.starts_with("um comando largado falhou nesta transacao"), "{message}");
+        assert_eq!(message.matches("um comando largado falhou nesta transacao").count(), 1, "{message}");
         assert!(!conn.is_broken());
     };
     let lose = |conn: &mut ConnectionAsync, wait: u64| {
@@ -620,6 +620,13 @@ fn an_error_nobody_saw_is_told_by_the_next_commit() {
         assert!(poll_once(&mut query).is_pending());
         thread::sleep(Duration::from_millis(wait));
         drop(query);
+        // nada mais roda nesta transacao: poderia ate ser um `COMMIT` escrito em SQL
+        let refused = block_on(stmt.query_each((), |_| Ok(ControlFlow::Continue(())))).unwrap_err();
+        assert!(refused.to_string().starts_with("um comando largado falhou nesta transacao"), "{refused}");
+        // nem ela, largada, muda o erro a contar
+        let mut query = stmt.query(());
+        assert!(poll_once(&mut query).is_pending());
+        thread::sleep(Duration::from_millis(20));
     };
 
     // execucao recusada; recusa antes da primeira linha; erro no 2o lote, com linhas ja entregues
@@ -678,15 +685,16 @@ fn an_error_nobody_saw_is_told_by_the_next_commit() {
         assert!(poll_once(&mut sent).is_pending());
         thread::sleep(Duration::from_millis(wait));
         drop(sent);
-        // o commit que traria o erro, tambem largado: ninguem viu ainda
-        let mut commit = conn.commit();
-        assert!(poll_once(&mut commit).is_pending());
-        thread::sleep(Duration::from_millis(100));
-        drop(commit);
-        // outro comando com autocommit confirmaria tudo: nem e enviado
-        told(block_on(conn.execute_batch("B")), &conn);
-        if wait == 20 {
-            told(block_on(conn.commit()), &conn);
+        // o commit que traria o erro, tambem largado, com outro ja na fila: ninguem viu ainda
+        {
+            let (mut commit, mut other) = (conn.commit(), conn.commit());
+            assert!(poll_once(&mut commit).is_pending());
+            assert!(poll_once(&mut other).is_pending());
+            thread::sleep(Duration::from_millis(100));
+            drop(commit);
+            if wait == 20 {
+                told(block_on(other), &conn);
+            }
         }
         block_on(conn.rollback()).unwrap();
         // a transacao seguinte nao tem nada com isso
@@ -695,6 +703,21 @@ fn an_error_nobody_saw_is_told_by_the_next_commit() {
         drop(conn);
         server.verify();
     }
+}
+
+/// Conexao caida: a transacao acabou com ela, e o erro e o da conexao.
+#[test]
+fn a_dead_connection_is_not_reported_as_an_open_transaction() {
+    let server = FakeServer::new(vec![Step::Expect(immediate(TRANS, "A")), Step::Hangup]);
+    let mut conn = connect_with_pending_work(&server);
+    let mut sent = conn.execute_batch("A");
+    assert!(poll_once(&mut sent).is_pending());
+    thread::sleep(Duration::from_millis(100));
+    drop(sent);
+    for result in [block_on(conn.commit()), block_on(conn.execute_batch("B")), block_on(conn.commit())] {
+        assert!(matches!(result, Err(Error::IoError(_))), "{result:?}");
+    }
+    assert!(conn.is_broken());
 }
 
 /// Erro que chegou a quem pediu, leitura largada que deu certo ou que parou por ter sido largada: o

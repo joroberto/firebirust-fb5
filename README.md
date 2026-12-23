@@ -387,9 +387,11 @@ Dropping a future halfway (a `tokio::time::timeout`, a `select!`) is safe:
 - An abandoned autocommit command is rolled back, unless its commit had already been sent: then it may have been
   confirmed. After an abandoned `commit`, check the database.
 - If there was unconfirmed work from `prepare_no_autocommit`, the abandoned command cannot be rolled back alone. Once
-  sent, it finishes and confirms both, as it would without being dropped. (`query_each` never confirms in that case.) If
-  it fails, the next `commit` returns that error once, instead of confirming, and until then autocommit commands are
-  refused with it. The transaction stays open: you decide with another `commit` or a `rollback`.
+  sent, it finishes and confirms both, as it would without being dropped. (`query_each` never confirms in that case: what
+  it wrote, if anything, waits for your `commit`.)
+- If that command fails, the next `commit` returns its error once, instead of confirming, and until then every command
+  outside an explicit transaction is refused with it. The work stays open: you decide with another `commit` or a
+  `rollback`.
 - If the server does not answer, the abandoned operation is cut after `socket_timeout` seconds (30 without that option)
   and the connection becomes `is_broken()`. An operation someone is still waiting for is never cut by this.
 - Opening the TCP connection cannot be interrupted, so without `connect_timeout` in the URL it has that same limit per

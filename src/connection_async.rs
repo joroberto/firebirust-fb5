@@ -112,9 +112,16 @@ impl ConnectionAsync {
         prepare(&self.handle, None, false, query)
     }
 
-    /// Confirma e encerra a transacao padrao, se ha uma aberta.
+    /// Confirma e encerra a transacao padrao, se ha uma aberta. Se um comando com autocommit falhou
+    /// nela e a future dele foi largada, devolve antes esse erro, uma vez, sem confirmar nada.
     pub fn commit(&self) -> Pending<'_, Result<(), Error>> {
-        Pending::new(async move { self.handle.call(|worker| worker.conn.commit()).await? })
+        Pending::new(async move {
+            let (result, told) = self.handle.call(|worker| worker.conn.commit_or_tell()).await?;
+            if told {
+                self.handle.later(|worker| worker.conn.failure_was_seen(), |_| ());
+            }
+            result
+        })
     }
 
     /// Desfaz e encerra a transacao padrao, se ha uma aberta.
