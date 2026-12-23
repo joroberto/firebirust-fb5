@@ -528,6 +528,77 @@ fn what_an_abandoned_call_opened_in_the_default_transaction_is_undone() {
     server.verify();
 }
 
+/// Conexao com a transacao padrao aberta e trabalho por confirmar, de um `prepare_no_autocommit`.
+fn connect_with_pending_work(server: &FakeServer) -> ConnectionAsync {
+    let conn = connect(server);
+    let pending = conn.handle.call(|worker| {
+        worker.conn.test_set_default(TRANS);
+        worker.conn.mark_dirty();
+    });
+    block_on(pending).unwrap();
+    conn
+}
+
+/// Sobre o trabalho por confirmar de outro comando nao da para desfazer so o que foi largado: ja
+/// enviado, vai ate o fim e confirma os dois; por enviar, nao e enviado. Nunca fica pendente, para
+/// entrar sem aviso no proximo commit.
+#[test]
+fn an_abandoned_command_never_stays_pending_with_the_work_of_another() {
+    // enviado: comando avulso
+    let server = FakeServer::new(vec![
+        Step::Expect(immediate(TRANS, "A")),
+        Step::Pause(Duration::from_millis(80)),
+        Step::Send(ok(1)),
+        Step::Expect(end(OP_COMMIT)),
+        Step::Send(ok(1)),
+    ]);
+    let mut conn = connect_with_pending_work(&server);
+    let mut sent = conn.execute_batch("A");
+    assert!(poll_once(&mut sent).is_pending());
+    thread::sleep(Duration::from_millis(30));
+    drop(sent);
+    drop(conn);
+    server.verify();
+
+    // enviado: comando com linhas, largado antes do 2o lote
+    let mut steps = prepared(false, ISC_INFO_SQL_STMT_SELECT);
+    steps.extend([
+        Step::Skip,
+        Step::Pause(Duration::from_millis(80)),
+        Step::Send(join(&[ok(1), rows(0..2, true)])),
+        Step::Skip, // 2o lote
+        Step::Send(rows(2..3, false)),
+        Step::Expect(free(1)),
+        Step::Expect(end(OP_COMMIT)),
+        Step::Send(ok(2)),
+        Step::Expect(free(2)),
+    ]);
+    let server = FakeServer::new(steps);
+    let mut conn = connect_with_pending_work(&server);
+    let mut stmt = block_on(conn.prepare(SQL)).unwrap();
+    let mut sent = stmt.query(());
+    assert!(poll_once(&mut sent).is_pending());
+    thread::sleep(Duration::from_millis(30));
+    drop(sent);
+    drop(stmt);
+    drop(conn);
+    server.verify();
+
+    // por enviar: largado durante o prepare
+    let mut steps = prepared(false, ISC_INFO_SQL_STMT_INSERT);
+    steps.insert(1, Step::Pause(Duration::from_millis(80)));
+    steps.extend([Step::Expect(join(&[free(2), end(OP_ROLLBACK)])), Step::Send(ok(2))]);
+    let server = FakeServer::new(steps);
+    let mut conn = connect_with_pending_work(&server);
+    let mut unsent = conn.execute(SQL, ());
+    assert!(poll_once(&mut unsent).is_pending());
+    thread::sleep(Duration::from_millis(30));
+    drop(unsent);
+    block_on(conn.rollback()).unwrap();
+    drop(conn);
+    server.verify();
+}
+
 /// `panic` na funcao de `query_each`: como na sincrona, chega a quem chamou, a transacao e desfeita
 /// e a conexao segue boa.
 #[test]
@@ -1026,6 +1097,17 @@ fn wakers_run_without_any_lock_held() {
         drop(guard);
         wait_for("aviso", || looked.load(Ordering::SeqCst));
     });
+    without_blocking("aviso do fechamento que usa o pool", || {
+        let pool = pool_of(1, |_| Vec::new());
+        let _guard = block_on(pool.get()).unwrap();
+        let mut waiting = pool.get();
+        let (looked, look) = (Arc::new(AtomicBool::new(false)), pool.clone());
+        let seen = looked.clone();
+        let waker = meddler(move || seen.store(look.total_count() == 1, Ordering::SeqCst), || ());
+        assert!(Pin::new(&mut waiting).poll(&mut Context::from_waker(&waker)).is_pending());
+        pool.close();
+        assert!(looked.load(Ordering::SeqCst));
+    });
     without_blocking("aviso antigo que fecha o pool ao ser solto", || {
         let pool = pool_of(1, |_| Vec::new());
         let _guard = block_on(pool.get()).unwrap();
@@ -1040,6 +1122,70 @@ fn wakers_run_without_any_lock_held() {
 }
 
 /// Pool fechado durante a abertura: quem esperava recebe erro, nao uma conexao.
+/// Fechar o pool encerra na hora quem abre ou confere uma conexao, mesmo com o servidor mudo, e
+/// ninguem abre outra.
+#[test]
+fn closing_the_pool_does_not_wait_for_the_server() {
+    for validate in [false, true] {
+        let delay = if validate { Duration::ZERO } else { Duration::from_millis(600) };
+        let options = PoolOptions::new().max_size(1).validate(validate);
+        let (pool, opened) = pool_with(options, delay, |_| Vec::new());
+        if validate {
+            drop(block_on(pool.get()).unwrap());
+            returned(&pool);
+        }
+        let mut getting = pool.get();
+        assert!(poll_once(&mut getting).is_pending());
+        thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        let closer = thread::spawn({
+            let pool = pool.clone();
+            move || {
+                thread::sleep(Duration::from_millis(50)); // com o `block_on` ja a espera do aviso
+                pool.close();
+            }
+        });
+        assert!(matches!(block_on(&mut getting), Err(Error::PoolError(_))), "validate={validate}");
+        assert!(started.elapsed() < Duration::from_millis(250), "validate={validate}: {:?}", started.elapsed());
+        closer.join().unwrap();
+        returned(&pool); // com `getting` ainda guardada: a vaga nao depende de quem a pediu
+        assert_eq!((opened.load(Ordering::SeqCst), pool.available_count()), (1, 0), "validate={validate}");
+    }
+}
+
+/// Fechado entre a vaga ser entregue, sem conexao, e ser retirada: ninguem abre outra.
+#[test]
+fn a_closed_pool_opens_nothing_for_a_slot_already_granted() {
+    let (pool, opened) = pool_with(PoolOptions::new().max_size(1), Duration::ZERO, |_| Vec::new());
+    let guard = block_on(pool.get()).unwrap();
+    let mut second = pool.get();
+    assert!(poll_once(&mut second).is_pending());
+    drop(guard.take());
+    wait_for("vaga entregue", || pool.test_waiting() == 0);
+    pool.close();
+    assert!(matches!(block_on(second), Err(Error::PoolError(_))));
+    returned(&pool);
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+}
+
+/// Conexao entregue a quem espera e invalidada antes de ser retirada: ele recebe outra.
+#[test]
+fn a_connection_invalidated_before_being_taken_is_replaced() {
+    let (pool, opened) = pool_with(PoolOptions::new().max_size(1), Duration::ZERO, |_| Vec::new());
+    let guard = block_on(pool.get()).unwrap();
+    let mut second = pool.get();
+    assert!(poll_once(&mut second).is_pending());
+    drop(guard);
+    wait_for("vaga entregue", || pool.test_waiting() == 0);
+    pool.clear();
+    assert_eq!(pool.test_getting(), 1);
+    drop(block_on(second).unwrap());
+    assert_eq!(pool.test_getting(), 0, "o aviso de fechamento ficou guardado");
+    assert_eq!(opened.load(Ordering::SeqCst), 2);
+    returned(&pool);
+    assert_eq!(pool.available_count(), 1);
+}
+
 #[test]
 fn closing_the_pool_reaches_who_is_opening_a_connection() {
     let (pool, _) = pool_with(PoolOptions::new().max_size(1), Duration::from_millis(80), |_| Vec::new());

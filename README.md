@@ -385,6 +385,8 @@ Dropping a future halfway (a `tokio::time::timeout`, a `select!`) is safe:
 - The connection is ready for the next command. Statements and transactions nobody received are released first.
 - An abandoned autocommit command is rolled back, unless its commit had already been sent: then it may have been
   confirmed. After an abandoned `commit`, check the database.
+- If there was unconfirmed work from `prepare_no_autocommit`, the abandoned command cannot be rolled back alone. Once
+  sent, it finishes and confirms both, as it would without being dropped. (`query_each` never confirms in that case.)
 - If the server does not answer, the abandoned operation is cut after `socket_timeout` seconds (30 without that option)
   and the connection becomes `is_broken()`. An operation someone is still waiting for is never cut by this.
 - Opening the TCP connection cannot be interrupted, so without `connect_timeout` in the URL it has that same limit per
@@ -410,7 +412,7 @@ let task = tokio::spawn({
 Waiting is first come, first served, and does not block the runtime. Whatever was left open in a returned connection is
 rolled back before anyone else gets it; if the server does not confirm, the connection is discarded. A `get` dropped
 while its connection was being opened keeps the slot until it is open, and leaves it in the pool: `max_size` is never
-exceeded.
+exceeded. `close` ends every `get` in progress at once, even if the server does not answer.
 
 ## Column Metadata (Statement Description)
 

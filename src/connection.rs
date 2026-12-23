@@ -48,7 +48,7 @@ pub struct Connection {
     /// A transacao padrao e um snapshot mantido (`hold_snapshot`): o autocommit nao a encerra.
     held: std::cell::Cell<bool>,
     /// Ligado pela versao assincrona quando largam a operacao em curso.
-    pub(crate) interrupted: Arc<AtomicBool>,
+    pub(crate) interrupted: std::cell::RefCell<Arc<AtomicBool>>,
     conn_params: ConnParams,
     conn_options: HashMap<String, String>,
 }
@@ -113,7 +113,7 @@ impl Connection {
             trans_handle: std::cell::Cell::new(-1),
             dirty: std::cell::Cell::new(false),
             held: std::cell::Cell::new(false),
-            interrupted: Arc::default(),
+            interrupted: Default::default(),
             conn_params,
             conn_options,
         }
@@ -122,7 +122,7 @@ impl Connection {
     /// Quem pediu a operacao em curso desistiu dela? Conferido entre lotes, entre linhas e antes do
     /// commit do autocommit, nunca no meio de uma resposta.
     pub(crate) fn check_interrupt(&self) -> Result<(), Error> {
-        if self.interrupted.load(Ordering::Relaxed) {
+        if self.interrupted.borrow().load(Ordering::Relaxed) {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "operacao abandonada").into());
         }
         Ok(())
@@ -160,6 +160,17 @@ impl Connection {
 
     /// Fim de um statement com autocommit na transacao padrao: confirma e encerra, exceto se for
     /// o snapshot mantido.
+    /// Um comando com autocommit vai entrar na transacao padrao. Sobre o trabalho por confirmar de
+    /// outro nao da para desfazer so este: largado, ou nem e enviado, ou vai ate o fim e confirma os
+    /// dois, como faria sem ser largado.
+    pub(crate) fn join_pending_work(&self) -> Result<(), Error> {
+        if self.dirty.get() {
+            self.check_interrupt()?;
+            self.interrupted.take();
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish_autocommit(&self) -> Result<(), Error> {
         if self.held.get() {
             return Ok(());
@@ -270,7 +281,10 @@ impl Connection {
     pub(crate) fn _execute_batch(&self, query: &str, trans: Option<i32>) -> Result<(), Error> {
         let handle = match trans {
             Some(h) => h,
-            None => self.default_trans()?,
+            None => {
+                self.join_pending_work()?;
+                self.default_trans()?
+            }
         };
         let executed = {
             let mut wp = self.wp.borrow_mut();

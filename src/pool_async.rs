@@ -1,6 +1,6 @@
 //! Pool de [`ConnectionAsync`], com as regras do [`ConnectionPool`] e sem bloquear o runtime.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -48,6 +48,9 @@ struct PoolState {
     /// Quem espera vaga, por ordem de chegada. So ha alguem aqui com todas ocupadas, e quem esta
     /// aqui ainda nao foi atendido: a resposta e dada ao tirar da fila, na mesma trava.
     waiting: VecDeque<Arc<Waiter>>,
+    /// Quem avisar quando o pool fechar: cada `get` em curso, por ordem de chegada.
+    getting: BTreeMap<u64, Waker>,
+    last_get: u64,
     invalidate_version: u64,
     closed: bool,
 }
@@ -95,6 +98,8 @@ impl ConnectionPoolAsync {
                 available: VecDeque::new(),
                 in_use: 0,
                 waiting: VecDeque::new(),
+                getting: BTreeMap::new(),
+                last_get: 0,
                 invalidate_version: 0,
                 closed: false,
             }),
@@ -103,7 +108,7 @@ impl ConnectionPoolAsync {
             // As vagas so voltam no fim: devolvida antes, a conexao viria junto com a vaga seguinte.
             let mut ready = Vec::new();
             for _ in 0..pool.options.min_size.min(pool.options.max_size) {
-                let permit = pool.permit()?.await?;
+                let permit = pool.permit().await?;
                 ready.push(pool.open(permit).await?.split());
             }
             for (idle, mut permit) in ready {
@@ -121,25 +126,26 @@ impl ConnectionPoolAsync {
     /// sendo aberta termina de abrir, na vaga dela, e fica no pool.
     pub fn get(self: &Arc<Self>) -> Pending<'static, Result<PoolGuardAsync, Error>> {
         let pool = self.clone();
-        Pending::new(async move {
-            let mut permit = pool.permit()?.await?;
-            while let Some(idle) = permit.idle.take() {
+        let work = Pending::new(async move {
+            let mut permit = pool.permit().await?;
+            loop {
+                // A que veio com a vaga pode ter sido invalidada, ou vencido, antes de chegar aqui.
+                let mut useless = Vec::new(); // soltas depois da trava
+                let idle = pool.next_idle(permit.idle.take(), &mut lock(&pool.state), &mut useless);
+                drop(useless);
+                let Some(idle) = idle else { return pool.open(permit).await };
                 let mut guard = PoolGuardAsync::new(idle, permit);
                 if !pool.options.validate || guard.ping().await {
-                    return pool.unless_closed(guard);
+                    return Ok(guard);
                 }
                 (_, permit) = guard.split();
-                let mut useless = Vec::new(); // soltas depois da trava
-                permit.idle = pool.next_idle(&mut lock(&pool.state), &mut useless);
             }
-            let guard = pool.open(permit).await?;
-            pool.unless_closed(guard)
-        })
-    }
-
-    /// Fechado enquanto a conexao era aberta ou conferida: ela nao e entregue.
-    fn unless_closed(&self, guard: PoolGuardAsync) -> Result<PoolGuardAsync, Error> {
-        if lock(&self.state).closed { Err(closed()) } else { Ok(guard) }
+        });
+        let mut state = lock(&self.state);
+        state.last_get += 1;
+        let getting = Getting { pool: self.clone(), id: state.last_get, work: Some(work) };
+        drop(state);
+        Pending::new(getting)
     }
 
     /// Abre uma conexao na vaga `permit`, que so fica livre quando a abertura termina.
@@ -150,16 +156,17 @@ impl ConnectionPoolAsync {
     }
 
     /// Entra na fila das vagas, ou ja ocupa uma, com uma conexao parada se houver.
-    fn permit(self: &Arc<Self>) -> Result<Turn, Error> {
+    async fn permit(self: &Arc<Self>) -> Result<Permit, Error> {
+        self.turn()?.await
+    }
+
+    fn turn(self: &Arc<Self>) -> Result<Turn, Error> {
         let mut useless = Vec::new(); // soltas depois da trava
         let mut state = lock(&self.state);
-        if state.closed {
-            return Err(closed());
-        }
         let turn = |place| Turn { pool: self.clone(), waiter: Arc::new(Waiter(Mutex::new(place))), alarm: None };
         if state.in_use < self.options.max_size {
             state.in_use += 1;
-            return Ok(turn(Place::Granted(self.next_idle(&mut state, &mut useless))));
+            return Ok(turn(Place::Granted(self.next_idle(None, &mut state, &mut useless))));
         }
         let mut turn = turn(Place::Waiting(None));
         state.waiting.push_back(turn.waiter.clone());
@@ -204,9 +211,9 @@ impl ConnectionPoolAsync {
         wake(waker);
     }
 
-    /// Tira a primeira conexao parada que ainda sirva; as outras vao para `useless`.
-    fn next_idle(&self, state: &mut PoolState, useless: &mut Vec<Idle>) -> Option<Idle> {
-        while let Some(idle) = state.available.pop_front() {
+    /// A primeira conexao que ainda sirva, entre `first` e as paradas; as outras vao para `useless`.
+    fn next_idle(&self, mut first: Option<Idle>, state: &mut PoolState, useless: &mut Vec<Idle>) -> Option<Idle> {
+        while let Some(idle) = first.take().or_else(|| state.available.pop_front()) {
             if self.is_valid(&idle, state.invalidate_version) {
                 return Some(idle);
             }
@@ -236,22 +243,27 @@ impl ConnectionPoolAsync {
         drop(cleared);
     }
 
-    /// Fecha o pool: quem espera e quem pedir depois recebe [`Error::PoolError`], e quem esta abrindo
-    /// uma conexao, assim que ela responder.
+    /// Fecha o pool: todo `get` em curso, esteja esperando a vez, abrindo ou conferindo uma conexao,
+    /// e todo pedido depois recebem [`Error::PoolError`] na hora. As emprestadas sao fechadas ao
+    /// voltar.
     pub fn close(&self) {
         let mut state = lock(&self.state);
         state.closed = true;
         let cleared = std::mem::take(&mut state.available);
-        let waiting = std::mem::take(&mut state.waiting);
-        let wakers: Vec<_> = waiting.iter().map(|waiter| waiter.settle(Place::Closed)).collect();
+        let getting = std::mem::take(&mut state.getting);
         drop(state);
         drop(cleared);
-        wakers.into_iter().for_each(wake);
+        getting.into_values().for_each(|waker| wake(Some(waker)));
     }
 
     #[cfg(test)]
     pub(crate) fn test_waiting(&self) -> usize {
         lock(&self.state).waiting.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_getting(&self) -> usize {
+        lock(&self.state).getting.len()
     }
 
     /// Get the current number of available connections
@@ -268,6 +280,40 @@ impl ConnectionPoolAsync {
     pub fn total_count(&self) -> usize {
         let state = lock(&self.state);
         state.available.len() + state.in_use
+    }
+}
+
+/// Um [`get`](ConnectionPoolAsync::get) em curso, que o fechamento do pool encerra onde estiver.
+struct Getting {
+    pool: Arc<ConnectionPoolAsync>,
+    id: u64,
+    /// `None` = encerrado pelo fechamento do pool.
+    work: Option<Pending<'static, Result<PoolGuardAsync, Error>>>,
+}
+
+impl Future for Getting {
+    type Output = Result<PoolGuardAsync, Error>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // Copiar e soltar um aviso tambem roda codigo do runtime: fora da trava.
+        let waker = context.waker().clone();
+        let mut state = lock(&self.pool.state);
+        let is_closed = state.closed;
+        let _unused = if is_closed { Some(waker) } else { state.getting.insert(self.id, waker) };
+        drop(state);
+        if is_closed {
+            self.work = None;
+        }
+        match &mut self.work {
+            Some(work) => Pin::new(work).poll(context),
+            None => Poll::Ready(Err(closed())),
+        }
+    }
+}
+
+impl Drop for Getting {
+    fn drop(&mut self) {
+        let _waker = lock(&self.pool.state).getting.remove(&self.id); // solto depois da trava
     }
 }
 
@@ -290,7 +336,6 @@ enum Place {
     Waiting(Option<Waker>),
     Granted(Option<Idle>),
     TimedOut,
-    Closed,
     /// Vaga retirada, ou quem esperava desistiu.
     Gone,
 }
@@ -333,7 +378,7 @@ impl Future for Turn {
         match settled {
             Place::Granted(idle) => Poll::Ready(Ok(Permit { pool: self.pool.clone(), idle })),
             Place::TimedOut => Poll::Ready(Err(Error::PoolTimeout)),
-            Place::Waiting(_) | Place::Closed | Place::Gone => Poll::Ready(Err(closed())),
+            Place::Waiting(_) | Place::Gone => Poll::Ready(Err(closed())), // so se for retirada duas vezes
         }
     }
 }

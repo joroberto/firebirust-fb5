@@ -351,9 +351,9 @@ impl Handle {
             let job: Job = Box::new(move |worker| {
                 worker.life.begin(number);
                 let value = (!filler.abandoned()).then(|| {
-                    worker.conn.interrupted = filler.slot.abandoned.clone();
+                    worker.conn.interrupted.replace(filler.slot.abandoned.clone());
                     let value = operation(worker);
-                    worker.conn.interrupted = Arc::default();
+                    worker.conn.interrupted.take();
                     value
                 });
                 // Antes do aviso: quem recebe a resposta ja encontra `is_broken` certo.

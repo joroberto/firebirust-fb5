@@ -244,6 +244,9 @@ impl StatementState {
     fn query_inner(&mut self, conn: &Connection, params: Result<Vec<BoundParam>, Error>) -> Result<Rows, Error> {
         self.last_affected = None;
         let params = params?;
+        if should_autocommit(self.autocommit, self.explicit_trans) {
+            conn.join_pending_work()?;
+        }
         let mut rows: VecDeque<Vec<CellValue>> = VecDeque::new();
         let mut pending = Vec::new();
         let trans = self.trans(conn)?;
